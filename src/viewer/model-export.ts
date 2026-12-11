@@ -5,6 +5,7 @@ import { writeObj } from '../core/export/obj';
 import { writePly } from '../core/export/ply';
 import { writeStl } from '../core/export/stl';
 import { MM_PER, type NamedUnit } from '../core/units';
+import { heatVertexColors } from './heatmap';
 import type { Model } from './model';
 import { upVector, type UpAxis } from './viewer';
 
@@ -17,7 +18,12 @@ export interface ExportSettings {
   unit: NamedUnit;
   up: ExportUp;
   colors: boolean;
+  /** the shown heat map's colours as vertex colours, in place of the file's */
+  heat: boolean;
 }
+
+/** Heat colours can be written: a heat map with values on the meshes themselves (not on their proxies only). */
+export const heatExportable = (model: Model, s: ExportSettings) => s.format !== 'stl' && model.heatOn && !model.heatProxyOnly;
 
 export const FORMAT_INFO: Record<ExportFormat, { ext: string; mime: string; note: string }> = {
   glb: { ext: 'glb', mime: 'model/gltf-binary', note: '网页、Blender、游戏引擎通用；带顶点色、材质和贴图。单位固定为米，+Y 朝上。' },
@@ -60,25 +66,28 @@ export async function exportJob(model: Model, matrix: THREE.Matrix4, s: ExportSe
     byKey.set(key, i);
     return i;
   };
+  const heat = s.heat && heatExportable(model, s);
   const parts: ExportPart[] = [];
   for (const rec of model.recordsUnder(model.tree, true)) {
     const d = rec.entry.data;
     if (!d.index.length) continue;
-    const vertexColors = s.colors && !!d.color;
+    const values = heat ? (rec.entry.geometry.getAttribute('heat') as THREE.BufferAttribute | undefined) : undefined;
+    const heatColors = values && values.count * 3 === d.position.length ? heatVertexColors(values.array as Float32Array) : null;
+    const vertexColors = heat || (s.colors && !!d.color);
     const groups = [];
     for (const g of d.groups) groups.push({ start: g.start, count: g.count, material: await materialOf(rec.slots[g.material] ?? -1, vertexColors) });
     parts.push({
       name: rec.node.label,
       position: d.position,
       normal: d.normal,
-      color: vertexColors ? d.color : null,
+      color: heat ? heatColors : vertexColors ? d.color : null,
       uv: d.uv,
       index: d.index,
       groups,
       matrix: matrix.clone().multiply(rec.mesh.matrixWorld).elements,
     });
   }
-  return { parts, materials, colors: s.colors, unit: s.format === 'glb' ? 'm' : s.unit };
+  return { parts, materials, colors: s.colors || heat, unit: s.format === 'glb' ? 'm' : s.unit };
 }
 
 export function writeModel(job: ExportJob, s: ExportSettings): ExportOutput {

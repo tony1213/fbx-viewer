@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { MeshBVH } from 'three-mesh-bvh';
+import { NO_VALUE } from '../core/analysis/heat';
 import type { SerializedBvh } from '../core/bvh';
 import type { MeshData, MeshGroup } from '../core/fbx/geometry';
 import type { ImportResult } from '../core/fbx/import';
@@ -131,6 +132,31 @@ export function compactAttribute(src: THREE.BufferAttribute, vertices: Uint32Arr
   return new THREE.BufferAttribute(out, k, src.normalized);
 }
 
+/** Per-vertex heat values into the geometry's `heat` attribute (made once, then refilled: no GPU buffer left behind). */
+function writeHeat(g: THREE.BufferGeometry, values: Float32Array | null): void {
+  const n = g.getAttribute('position').count;
+  let attr = g.getAttribute('heat') as THREE.BufferAttribute | undefined;
+  if (!attr || attr.count !== n) {
+    attr = new THREE.BufferAttribute(new Float32Array(n), 1);
+    g.setAttribute('heat', attr);
+  }
+  const a = attr.array as Float32Array;
+  if (values && values.length === n) a.set(values);
+  else a.fill(NO_VALUE);
+  attr.needsUpdate = true;
+}
+
+/** what a heat map measures */
+export type HeatKind = 'thickness' | 'deviation';
+
+/** Heat values for the vertices of a meshes' interaction proxy. */
+export interface HeatValues {
+  /** a value per vertex of the shown mesh, or null */
+  full: Float32Array | null;
+  /** a value per proxy vertex (taken from `full` when null) */
+  proxy: Float32Array | null;
+}
+
 const newState = (data: MeshData): MeshState => ({ data, geometry: makeGeometry(data), proxy: null, proxyVertices: null, edges: null, proxyEdges: null });
 
 /** Frees what a state uploaded to the GPU; with `all`, also its BVH (the state is gone for good). */
@@ -166,6 +192,11 @@ export class Model {
   wireframe = false;
   /** edits that can be undone, oldest first */
   readonly history: EditStep[] = [];
+  /** a heat map is shown (thickness, deviation) */
+  heatOn = false;
+  /** the heat map has values on the proxies only (a quick result): they are drawn at rest too */
+  heatProxyOnly = false;
+  heatKind: HeatKind | null = null;
   private lowRes = false;
   private readonly selectionBox = new THREE.Box3Helper(new THREE.Box3(), 0x2f6fec);
 
@@ -328,6 +359,10 @@ export class Model {
 
   private show(entry: GeometryEntry, st: MeshState): void {
     if (entry.geometry !== st.geometry) releaseState(entry, false);
+    // other meshes: their heat values are gone
+    this.heatOn = false;
+    this.heatProxyOnly = false;
+    this.heatKind = null;
     Object.assign(entry, { data: st.data, geometry: st.geometry, proxy: st.proxy, proxyVertices: st.proxyVertices, edges: st.edges, proxyEdges: st.proxyEdges });
     this.attach(entry);
   }
@@ -433,6 +468,43 @@ export class Model {
   }
 
   // ---------------------------------------------------------------------------
+  // heat maps
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Colours the meshes by per-vertex values (heatmap.ts sets the scale). Geometries missing from `values` show grey.
+   * `proxyOnly`: the values are on the proxies only, which are then drawn at rest as well.
+   */
+  setHeat(values: Map<GeometryEntry, HeatValues>, proxyOnly: boolean, kind: HeatKind): void {
+    for (const entry of this.geometries) {
+      const v = values.get(entry);
+      if (!proxyOnly || !entry.proxy) writeHeat(entry.geometry, v?.full ?? null);
+      if (entry.proxy) {
+        let p = v?.proxy ?? null;
+        if (!p && v?.full && entry.proxyVertices) {
+          p = new Float32Array(entry.proxyVertices.length);
+          for (let i = 0; i < p.length; i++) p[i] = v.full[entry.proxyVertices[i]];
+        }
+        writeHeat(entry.proxy, p);
+      }
+    }
+    this.heatOn = true;
+    this.heatProxyOnly = proxyOnly;
+    this.heatKind = kind;
+    this.applyMaterials();
+    this.applyLod();
+  }
+
+  clearHeat(): void {
+    if (!this.heatOn) return;
+    this.heatOn = false;
+    this.heatProxyOnly = false;
+    this.heatKind = null;
+    this.applyMaterials();
+    this.applyLod();
+  }
+
+  // ---------------------------------------------------------------------------
   // display
   // ---------------------------------------------------------------------------
 
@@ -441,7 +513,7 @@ export class Model {
       const d = rec.entry.data;
       const groupMaterials = d.groups.map((g) => g.material);
       const flat = !d.fileNormals && d.stats.triangles <= FLAT_MAX_TRIANGLES;
-      const m = this.materials.forMesh(this.shading, this.xray, rec.slots, !!d.color, groupMaterials, flat);
+      const m = this.heatOn ? this.materials.heatMaterial(this.xray, flat) : this.materials.forMesh(this.shading, this.xray, rec.slots, !!d.color, groupMaterials, flat);
       rec.mesh.material = m;
       if (rec.proxy) rec.proxy.material = m;
     }
@@ -471,7 +543,7 @@ export class Model {
 
   private applyLod(): void {
     for (const rec of this.records) {
-      const low = this.lowRes && !!rec.proxy;
+      const low = (this.lowRes || this.heatProxyOnly) && !!rec.proxy;
       rec.mesh.visible = !low;
       if (rec.proxy) rec.proxy.visible = low;
       // while moving, the proxy's own edges; at rest the full edges once computed (else the proxy's meanwhile)

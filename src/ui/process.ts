@@ -21,6 +21,8 @@ export interface ProcessHost {
   /** turn the section off (after cropping) */
   closeSection(): void;
   syncToolbar(): void;
+  /** another panel works on the meshes (analysis): edits wait for it */
+  otherBusy(): boolean;
 }
 
 const nextFrame = () => new Promise<void>((r) => setTimeout(r, 0));
@@ -33,7 +35,7 @@ const countLabel = (n: number) => (n >= 10_000 && n % 10_000 === 0 ? `${n / 10_0
 export class ProcessPanel {
   open = false;
   private model: Model | null = null;
-  private busy = false;
+  busy = false;
   private cancelled = false;
   private readonly handles = new Set<TaskHandle<unknown>>();
   private timer = 0;
@@ -166,13 +168,13 @@ export class ProcessPanel {
       ...ratios.map((n, i) => `<button class="btn small" data-target="${n}" title="${fmtInt(n)} 面">${[50, 25, 10][i]}%</button>`),
     ].join('');
     this.el.colors.disabled = !model.geometries.some((e) => e.data.color);
-    this.el.run.disabled = this.busy;
+    this.el.run.disabled = this.busy || this.host.otherBusy();
     this.el.cancel.hidden = !this.busy;
     this.el.reset.disabled = !model.transformed;
     this.el.xfState.textContent = model.transformed ? '已变换（导出时一并应用）' : '';
     const section = this.host.section();
     const on = !!section?.enabled;
-    this.el.cropRun.disabled = this.busy || !on || !model.bvhReady;
+    this.el.cropRun.disabled = this.busy || this.host.otherBusy() || !on || !model.bvhReady;
     this.el.cropHint.textContent = on
       ? '去掉剖切隐藏的一侧（用剖切面板里的「反向」换一侧）。'
       : '先打开剖切（C）选好方向和位置，再按剖切面裁掉一侧。';
@@ -195,7 +197,7 @@ export class ProcessPanel {
 
   private async simplify(): Promise<void> {
     const model = this.model;
-    if (!model || this.busy) return;
+    if (!model || this.busy || this.host.otherBusy()) return;
     const target = Math.round(Number(this.el.target.value));
     const entries = this.shownEntries();
     const total = entries.reduce((s, e) => s + e.data.stats.triangles, 0);
@@ -246,7 +248,7 @@ export class ProcessPanel {
       model.applyEdit(`减面到 ${countLabel(target)} 面`, changes);
       this.host.afterEdit();
       const s = fmtSeconds(performance.now() - start);
-      this.el.status.innerHTML = `<span class="ok">已减面：${fmtInt(total)} → <b>${fmtInt(after)}</b> 面，最大偏差约 ${esc(formatLength(error * model.mm, 3))}（${s}）</span>`;
+      this.el.status.innerHTML = `<span class="ok">已减面：${fmtInt(total)} → <b>${fmtInt(after)}</b> 面，估计误差约 ${esc(formatLength(error * model.mm, 3))}（${s}）</span><div class="muted">绝大部分位置的偏差都在估计值以内，个别地方会超出；要量出实际偏差，可导出后在原模型上用「分析 › 版本对比」打开它。</div>`;
     } catch (e) {
       if (!(e instanceof CancelledError) && !this.cancelled) {
         this.el.status.innerHTML = '';
@@ -261,6 +263,7 @@ export class ProcessPanel {
     this.busy = true;
     this.cancelled = false;
     this.render();
+    this.host.syncToolbar();
   }
 
   private end(): void {
@@ -269,6 +272,7 @@ export class ProcessPanel {
     this.busy = false;
     if (this.cancelled) this.el.status.innerHTML = '<span class="warn">已取消</span>';
     this.render();
+    this.host.syncToolbar();
   }
 
   private progress(text: string, p: number | null, start: number): void {
@@ -325,7 +329,7 @@ export class ProcessPanel {
   private async crop(): Promise<void> {
     const model = this.model;
     const section = this.host.section();
-    if (!model || this.busy) return;
+    if (!model || this.busy || this.host.otherBusy()) return;
     if (!section?.enabled) {
       this.host.toast('先打开剖切（C）并调整位置，再裁切', 'info', 3000);
       return;

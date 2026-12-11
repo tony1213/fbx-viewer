@@ -1363,3 +1363,165 @@ svg {
 .task-status .warn {
   color: #a15c00;
 }
+
+/* ---------- analysis ---------- */
+
+.tabs {
+  display: flex;
+  margin-bottom: 4px;
+}
+
+.tabs button {
+  flex: 1;
+}
+
+.card input.inline-num {
+  width: 64px;
+  height: 24px;
+}
+
+.check-result .verdict {
+  margin: 8px 0 4px;
+  font-weight: 600;
+}
+
+.check-result .verdict.ok {
+  color: #1d7a46;
+}
+
+.check-result .verdict.bad {
+  color: var(--danger);
+}
+
+.check-result .verdict.warn {
+  color: #a15c00;
+}
+
+.check-result .swatch {
+  display: inline-block;
+  width: 10px;
+  height: 3px;
+  margin: 0 4px 3px 0;
+  vertical-align: middle;
+  border-radius: 1px;
+}
+
+.found-list {
+  margin: 4px 0 2px;
+  padding: 0;
+  list-style: none;
+  font-size: 12px;
+}
+
+.found-list li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 0;
+}
+
+.found-list li > span:first-child {
+  flex: 1;
+  color: var(--text-2);
+}
+
+.found-list .btn.small {
+  height: 20px;
+  padding: 0 6px;
+  font-size: 11.5px;
+}
+
+.histogram {
+  display: flex;
+  align-items: flex-end;
+  gap: 1px;
+  height: 46px;
+  margin: 8px 0 2px;
+}
+
+.histogram > div {
+  flex: 1;
+  min-height: 1px;
+  border-radius: 1px 1px 0 0;
+}
+
+.histogram-axis {
+  display: flex;
+  justify-content: space-between;
+  font-size: 11px;
+  color: var(--text-3);
+}
+
+.heat-legend {
+  position: absolute;
+  left: 12px;
+  bottom: 12px;
+  width: 260px;
+  padding: 8px 10px 7px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.92);
+  box-shadow: var(--shadow);
+  font-size: 12px;
+  z-index: 4;
+}
+
+.heat-legend .title {
+  margin-bottom: 5px;
+  font-weight: 600;
+}
+
+.heat-legend .bar {
+  height: 10px;
+  border-radius: 3px;
+}
+
+.heat-legend .ticks {
+  position: relative;
+  height: 16px;
+  margin-top: 2px;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.heat-legend .ticks span {
+  position: absolute;
+  top: 0;
+  transform: translateX(-50%);
+  white-space: nowrap;
+}
+
+.heat-legend .ticks span:first-child {
+  transform: none;
+}
+
+.heat-legend .ticks span:last-child {
+  transform: translateX(-100%);
+}
+
+.heat-legend .note {
+  margin-top: 2px;
+  color: var(--text-3);
+  font-size: 11px;
+}
+
+.heat-legend .note i {
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  margin-right: 3px;
+  border-radius: 2px;
+  vertical-align: -1px;
+}
+
+.heat-tip {
+  position: absolute;
+  padding: 3px 7px;
+  border-radius: 5px;
+  background: rgba(29, 35, 48, 0.86);
+  color: #fff;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+  white-space: nowrap;
+  z-index: 6;
+}

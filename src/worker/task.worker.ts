@@ -1,6 +1,11 @@
 /// <reference lib="webworker" />
+import { deviation } from '../core/analysis/deviation';
 import { uniqueEdges } from '../core/analysis/edges';
-import { buildBvh } from '../core/bvh';
+import { despeckle } from '../core/analysis/heat';
+import { thickness } from '../core/analysis/thickness';
+import { analyzeTopology } from '../core/analysis/topology';
+import { buildBvh, deserializeBvh } from '../core/bvh';
+import { planRepair } from '../core/edit/repair';
 import { simplifyChunk } from '../core/edit/simplify';
 import { buildProxy } from '../core/lod';
 import type { Task, TaskResponse } from './tasks';
@@ -34,6 +39,35 @@ async function run(task: Task): Promise<[unknown, Transferable[]]> {
     case 'simplify': {
       const r = await simplifyChunk(task.chunk);
       return [r, [r.index.buffer]];
+    }
+    case 'topology': {
+      const r = analyzeTopology(task.position, task.index, task.weld, progress);
+      return [r, [r.borderLines.buffer, r.nonManifoldLines.buffer, r.flippedLines.buffer]];
+    }
+    case 'repair': {
+      const r = planRepair(task.position, task.index, task.weld, task.options);
+      return [r, r ? [r.drop.buffer] : []];
+    }
+    case 'thickness': {
+      const bvh = deserializeBvh(task.position, task.index, task.bvh);
+      let vertices = task.vertices ? task.vertices.subarray(task.from, task.to) : null;
+      if (!vertices) {
+        vertices = new Uint32Array(task.to - task.from);
+        for (let i = 0; i < vertices.length; i++) vertices[i] = task.from + i;
+      }
+      const values = thickness(bvh, task.position, task.normal, vertices, { near: task.near, far: task.far }, progress) as Float32Array<ArrayBuffer>;
+      return [{ values }, [values.buffer]];
+    }
+    case 'despeckle': {
+      const r = despeckle(task.values, task.index);
+      const values = r.values as Float32Array<ArrayBuffer>;
+      return [{ values, changed: r.changed }, [values.buffer]];
+    }
+    case 'deviation': {
+      const bvh = deserializeBvh(task.position, task.index, task.bvh);
+      const ref = { bvh, position: task.position, index: task.index, normal: task.normal };
+      const values = deviation(ref, task.points, task.far, progress) as Float32Array<ArrayBuffer>;
+      return [{ values }, [values.buffer]];
     }
   }
 }

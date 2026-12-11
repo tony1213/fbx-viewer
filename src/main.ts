@@ -7,6 +7,7 @@ import { CancelledError, ModelLoader } from './loader';
 import { downloadModel, fileNameOf, pageAddress, resolveModelUrl, type DownloadProgress } from './remote';
 import { loadSettings, saveSettings, saveUnit, savedUnit } from './settings';
 import { runTask, type TaskHandle } from './tasks';
+import { AnalysisPanel } from './ui/analysis-panel';
 import { $, esc, fmtInt, fmtSize, fmtSeconds } from './ui/dom';
 import { ExportPanel } from './ui/export-panel';
 import { InfoPanel, sizeText } from './ui/info-panel';
@@ -72,6 +73,8 @@ class App {
   /** simplify, placement, crop */
   readonly process: ProcessPanel;
   readonly exporter: ExportPanel;
+  /** mesh check, thickness, deviation from another version */
+  readonly analysis: AnalysisPanel;
   model: Model | null = null;
   private baseName = 'model';
   private loadTimer = 0;
@@ -146,10 +149,19 @@ class App {
         if (this.tools.section?.enabled) this.tools.toggleSection();
       },
       syncToolbar: () => this.syncToolbar(),
+      otherBusy: () => !!this.analysis?.busy,
     });
     this.exporter = new ExportPanel(this.viewer, {
       toast: (message, kind, timeout) => this.showToast(message, kind, timeout),
       syncToolbar: () => this.syncToolbar(),
+    });
+    this.analysis = new AnalysisPanel(this.viewer, {
+      toast: (message, kind, timeout) => this.showToast(message, kind, timeout),
+      afterEdit: () => this.afterEdit(),
+      syncToolbar: () => this.syncToolbar(),
+      clip: () => this.tools.clip,
+      otherBusy: () => this.process.busy,
+      heatChanged: () => this.exporter.render(),
     });
 
     this.tree = new SceneTree($('#tree'), {
@@ -303,6 +315,7 @@ class App {
     this.tools.setModel(model);
     this.process.setModel(model);
     this.exporter.setModel(model);
+    this.analysis.setModel(model);
     this.el.search.value = '';
     this.info.showSelection(model, null);
     this.bg = { proxy: '', bvh: '', edges: '' };
@@ -339,6 +352,7 @@ class App {
     this.tools.setModel(null);
     this.process.setModel(null);
     this.exporter.setModel(null);
+    this.analysis.setModel(null);
     this.model?.dispose();
     this.model = null;
     this.tree.setModel(null);
@@ -478,12 +492,14 @@ class App {
     }
     if (model.bvhReady) this.tools.onBvhReady();
     this.process.render();
+    this.analysis.render();
   }
 
   /** The meshes changed (simplify, crop, undo): derive again what they need, refresh what shows them. */
   private afterEdit(): void {
     const model = this.model;
     if (!model) return;
+    this.analysis.invalidate();
     this.startBackground(model);
     this.tools.refresh();
     this.info.showModel(model);
@@ -504,6 +520,7 @@ class App {
     this.info.refreshSelection();
     this.updateStatus();
     this.exporter.render();
+    this.analysis.placementChanged();
     this.viewer.requestRender();
   }
 
@@ -587,7 +604,7 @@ class App {
       case 'close-toast':
         return this.hideToast();
       default:
-        if (!this.tools.runAction(action) && !this.process.runAction(action, el)) this.exporter.runAction(action);
+        if (!this.tools.runAction(action) && !this.process.runAction(action, el) && !this.analysis.runAction(action)) this.exporter.runAction(action);
     }
   }
 
@@ -602,8 +619,10 @@ class App {
     set('section', !!this.tools.section?.enabled);
     set('process', !!this.process?.open);
     set('export', !!this.exporter?.open);
-    // the crop button follows the section
+    set('analysis', !!this.analysis?.open);
+    // the crop button follows the section; edits and analysis wait for each other
     this.process?.render();
+    this.analysis?.render();
     this.el.upAxis.value = this.viewer.upAxis;
     this.el.shading.value = this.settings.shading;
     this.el.lodToggle.checked = this.settings.lod;
@@ -661,6 +680,7 @@ class App {
     this.tools.refresh();
     this.process.render();
     this.exporter.render();
+    this.analysis.unitChanged();
   }
 
   // ---------------------------------------------------------------------------
@@ -741,6 +761,7 @@ class App {
     this.tools.refresh();
     this.process.render();
     this.exporter.render();
+    this.analysis.render();
     this.viewer.requestRender();
   }
 
@@ -761,8 +782,14 @@ class App {
       if (!d || d.button !== 0 || Math.hypot(e.clientX - d.x, e.clientY - d.y) > 4) return;
       this.onCanvasClick(e);
     });
-    canvas.addEventListener('pointermove', (e) => this.tools.handleMove(e));
-    canvas.addEventListener('pointerleave', () => this.tools.handleLeave());
+    canvas.addEventListener('pointermove', (e) => {
+      this.tools.handleMove(e);
+      this.analysis.handleMove(e);
+    });
+    canvas.addEventListener('pointerleave', () => {
+      this.tools.handleLeave();
+      this.analysis.handleLeave();
+    });
     canvas.addEventListener('dblclick', (e) => {
       if (!this.model) return;
       const hit = pick(this.viewer, this.model, e.clientX, e.clientY, this.tools.clip);

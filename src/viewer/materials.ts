@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import type { ImportResult } from '../core/fbx/import';
 import type { MapSlot, MaterialData, TextureData } from '../core/fbx/scene';
+import { patchHeat } from './heatmap';
 
 export type Shading = 'original' | 'clay' | 'matcap-clay' | 'matcap-wax' | 'matcap-porcelain' | 'normal';
 
@@ -39,7 +40,15 @@ export function setBackTint(mode: 'off' | 'highlight' | 'section'): void {
   backface.uBackStrict.value = mode === 'highlight' ? 1 : 0;
 }
 
-function onBeforeCompile(shader: THREE.WebGLProgramParametersWithUniforms): void {
+/** the tint, after everything else (tone mapping and colour space included) */
+const TINT = '\tif ( uBackStrict > 0.5 ? ! gl_FrontFacing : bvInside ) gl_FragColor.rgb = mix( gl_FragColor.rgb, uBackColor, uBackMix );\n';
+/**
+ * Heat maps: their colours are the values, so the red highlight (strict mode) stays off them; a section's cut surface
+ * still shows.
+ */
+const HEAT_TINT = '\tif ( uBackStrict < 0.5 && bvInside ) gl_FragColor.rgb = mix( gl_FragColor.rgb, uBackColor, uBackMix );\n';
+
+function onBeforeCompile(shader: THREE.WebGLProgramParametersWithUniforms, tint = TINT): void {
   shader.uniforms.uBackColor = backface.uBackColor;
   shader.uniforms.uBackMix = backface.uBackMix;
   shader.uniforms.uBackStrict = backface.uBackStrict;
@@ -49,9 +58,9 @@ function onBeforeCompile(shader: THREE.WebGLProgramParametersWithUniforms): void
   const fs = shader.fragmentShader
     .replace('void main() {', 'uniform vec3 uBackColor;\nuniform float uBackMix;\nuniform float uBackStrict;\nvarying vec3 vToEye;\nvoid main() {\n\tbool bvInside = ! gl_FrontFacing;')
     .replace('#include <normal_fragment_begin>', NORMAL_BEGIN);
-  // the last brace closes main(): tint after everything else (tone mapping and colour space included)
+  // the last brace closes main()
   const end = fs.lastIndexOf('}');
-  shader.fragmentShader = `${fs.slice(0, end)}\tif ( uBackStrict > 0.5 ? ! gl_FrontFacing : bvInside ) gl_FragColor.rgb = mix( gl_FragColor.rgb, uBackColor, uBackMix );\n${fs.slice(end)}`;
+  shader.fragmentShader = `${fs.slice(0, end)}${tint}${fs.slice(end)}`;
 }
 
 function prepare<T extends THREE.Material>(m: T): T {
@@ -60,7 +69,7 @@ function prepare<T extends THREE.Material>(m: T): T {
   m.polygonOffset = true;
   m.polygonOffsetFactor = 1;
   m.polygonOffsetUnits = 1;
-  m.onBeforeCompile = onBeforeCompile;
+  m.onBeforeCompile = (shader) => onBeforeCompile(shader);
   return m;
 }
 
@@ -73,6 +82,9 @@ interface MatcapLook {
   /** light wrapping into the shadow side (soft, waxy) */
   wrap: number;
 }
+
+/** lighting under heat-map colours: neutral, so the colours read true */
+const HEAT_LOOK: MatcapLook = { base: [0.98, 0.98, 0.98], shadow: [0.4, 0.4, 0.42], spec: 0.22, shininess: 28, rim: 0.06, wrap: 0.35 };
 
 const MATCAPS: Record<'matcap-clay' | 'matcap-wax' | 'matcap-porcelain', MatcapLook> = {
   'matcap-clay': { base: [0.8, 0.72, 0.64], shadow: [0.28, 0.24, 0.22], spec: 0.12, shininess: 12, rim: 0.12, wrap: 0.25 },
@@ -214,6 +226,29 @@ export class MaterialSet {
     (m as THREE.MeshStandardMaterial).flatShading = flat;
     applyXray(m, xray);
     this.shared.set(key, this.track(prepare(m)));
+    return m;
+  }
+
+  /** Heat-map colours (see heatmap.ts) on neutral MatCap lighting; needs the `heat` attribute. */
+  heatMaterial(xray: boolean, flat: boolean): THREE.Material {
+    const key = `heat:${xray}:${flat}`;
+    let m = this.shared.get(key);
+    if (m) return m;
+    let tex = this.matcaps.get('heat');
+    if (!tex) {
+      tex = matcapTexture(HEAT_LOOK);
+      this.matcaps.set('heat', tex);
+    }
+    const mat = new THREE.MeshMatcapMaterial({ matcap: tex, flatShading: flat });
+    applyXray(mat, xray);
+    prepare(mat);
+    mat.onBeforeCompile = (shader) => {
+      onBeforeCompile(shader, HEAT_TINT);
+      patchHeat(shader);
+    };
+    mat.customProgramCacheKey = () => 'heat';
+    m = this.track(mat);
+    this.shared.set(key, m);
     return m;
   }
 

@@ -19,3 +19,17 @@ export function buildBvh(position: Float32Array, index: Uint32Array, onProgress?
   const serialized = MeshBVH.serialize(bvh, { cloneBuffers: false });
   return { roots: serialized.roots as ArrayBuffer[], indirect: serialized.indirectBuffer as Uint32Array<ArrayBuffer> };
 }
+
+/** A BVH posted to a worker, rebuilt there over the same position and index arrays. */
+export function deserializeBvh(position: Float32Array, index: Uint32Array, s: SerializedBvh): MeshBVH {
+  const geometry = new BufferGeometry();
+  geometry.setAttribute('position', new BufferAttribute(position, 3));
+  geometry.setIndex(new BufferAttribute(index, 1));
+  return MeshBVH.deserialize({ version: 1, roots: s.roots, index: null, indirectBuffer: s.indirect } as never, geometry, { setIndex: false });
+}
+
+/** The buffers of a BVH, to post to a worker (posting copies them; nothing here is copied). */
+export function serializeBvh(bvh: MeshBVH): SerializedBvh {
+  const s = MeshBVH.serialize(bvh, { cloneBuffers: false });
+  return { roots: s.roots as ArrayBuffer[], indirect: s.indirectBuffer as Uint32Array<ArrayBuffer> };
+}

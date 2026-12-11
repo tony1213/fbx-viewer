@@ -1,6 +1,6 @@
 import type { NamedUnit } from '../core/units';
 import { download } from '../viewer/export';
-import { collect, exportJob, exportMatrix, FORMAT_INFO, writeModel, type ExportFormat, type ExportSettings, type ExportUp } from '../viewer/model-export';
+import { collect, exportJob, exportMatrix, FORMAT_INFO, heatExportable, writeModel, type ExportFormat, type ExportSettings, type ExportUp } from '../viewer/model-export';
 import type { Model } from '../viewer/model';
 import type { Viewer } from '../viewer/viewer';
 import { $, esc, fmtInt, fmtSeconds, fmtSize } from './dom';
@@ -18,7 +18,7 @@ export class ExportPanel {
   private model: Model | null = null;
   private busy = false;
   private cancelled = false;
-  private settings: ExportSettings = { format: 'glb', unit: 'mm', up: 'keep', colors: true };
+  private settings: ExportSettings = { format: 'glb', unit: 'mm', up: 'keep', colors: true, heat: false };
 
   private readonly el = {
     card: $('#export-card'),
@@ -30,6 +30,10 @@ export class ExportPanel {
     up: $<HTMLSelectElement>('#export-up'),
     colorsRow: $('#export-colors-row'),
     colors: $<HTMLInputElement>('#export-colors'),
+    heatRow: $('#export-heat-row'),
+    heat: $<HTMLInputElement>('#export-heat'),
+    heatLabel: $('#export-heat-label'),
+    heatNote: $('#export-heat-note'),
     summary: $('#export-summary'),
     run: $<HTMLButtonElement>('#export-run'),
     cancel: $<HTMLButtonElement>('#export-cancel'),
@@ -52,6 +56,7 @@ export class ExportPanel {
     this.el.unit.addEventListener('change', () => this.set({ unit: this.el.unit.value as NamedUnit }));
     this.el.up.addEventListener('change', () => this.set({ up: this.el.up.value as ExportUp }));
     this.el.colors.addEventListener('change', () => this.set({ colors: this.el.colors.checked }));
+    this.el.heat.addEventListener('change', () => this.set({ heat: this.el.heat.checked }));
   }
 
   private set(change: Partial<ExportSettings>): void {
@@ -102,12 +107,20 @@ export class ExportPanel {
     this.el.unit.value = s.unit;
     this.el.up.value = s.up;
     const hasColors = model.geometries.some((e) => e.data.color);
-    this.el.colorsRow.hidden = s.format === 'stl' || !hasColors;
+    // a heat map on screen: its colours can take the place of the file's
+    const heatShown = model.heatOn && s.format !== 'stl';
+    const heat = s.heat && heatExportable(model, s);
+    this.el.heatRow.hidden = !heatShown;
+    this.el.heat.disabled = !heatExportable(model, s);
+    this.el.heat.checked = heat;
+    this.el.heatLabel.textContent = `${HEAT_NAME[model.heatKind ?? 'thickness']}热力图的颜色作顶点色`;
+    this.el.heatNote.hidden = !heatShown || heatExportable(model, s);
+    this.el.colorsRow.hidden = s.format === 'stl' || !hasColors || heat;
     this.el.colors.checked = s.colors;
     const recs = model.recordsUnder(model.tree, true).filter((r) => r.entry.data.index.length);
     const tris = recs.reduce((n, r) => n + r.entry.data.stats.triangles, 0);
     const verts = recs.reduce((n, r) => n + r.entry.data.stats.vertices, 0);
-    const size = estimate(s, verts, tris, hasColors && s.colors);
+    const size = estimate(s, verts, tris, (hasColors && s.colors) || heat);
     const state = [model.edited ? '已编辑的网格' : '', model.transformed ? '含变换' : ''].filter(Boolean).join('，');
     this.el.summary.innerHTML = recs.length
       ? `<p>${fmtInt(recs.length)} 个网格 · ${fmtInt(tris)} 面${state ? `（${state}）` : ''} · 约 ${fmtSize(size)}</p>${
@@ -122,6 +135,7 @@ export class ExportPanel {
     const model = this.model;
     if (!model || this.busy) return;
     const s = { ...this.settings };
+    const heat = s.heat && heatExportable(model, s) ? model.heatKind : null;
     this.busy = true;
     this.cancelled = false;
     this.render();
@@ -139,9 +153,10 @@ export class ExportPanel {
         return;
       }
       const base = model.fileName.replace(/\.[^.]+$/, '') || 'model';
-      const suffix = model.edited ? `-${fmtShort(model.totals.triangles)}面` : '';
+      const suffix = (model.edited ? `-${fmtShort(model.totals.triangles)}面` : '') + (heat ? `-${HEAT_NAME[heat]}` : '');
       download(blob, `${base}${suffix}.${info.ext}`);
-      this.el.status.innerHTML = `<span class="ok">已导出 ${esc(s.format.toUpperCase())}：${fmtSize(blob.size)}（${fmtSeconds(performance.now() - start)}），浏览器开始下载。</span>`;
+      const what = heat ? `（${HEAT_NAME[heat]}热力图作顶点色）` : '';
+      this.el.status.innerHTML = `<span class="ok">已导出 ${esc(s.format.toUpperCase())}${what}：${fmtSize(blob.size)}（${fmtSeconds(performance.now() - start)}），浏览器开始下载。</span>`;
     } catch (e) {
       const memory = e instanceof RangeError || (e instanceof Error && /memory|allocation/i.test(e.message));
       this.el.status.innerHTML = '';
@@ -152,6 +167,8 @@ export class ExportPanel {
     }
   }
 }
+
+const HEAT_NAME = { thickness: '厚度', deviation: '偏差' } as const;
 
 /** File size before writing (OBJ roughly). */
 function estimate(s: ExportSettings, verts: number, tris: number, colors: boolean): number {
