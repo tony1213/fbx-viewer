@@ -139,17 +139,34 @@ svg {
   font-variant-numeric: tabular-nums;
 }
 
-/* the full toolbar needs about 1420 px: below that it gets tighter and 「打开链接」 shrinks to its
-   icon, so it still fits on one row at 1366 px */
-@media (max-width: 1439px) {
+/* the full toolbar needs about 1580 px (Linux fonts; others differ a little, hence the margins). Below 1660 px it
+   gets tighter, about 1320 px: the tool buttons drop their icons (not their names) and 「打开链接」 shrinks to its
+   icon, so it fits on one row at 1366 px. Below 1360 px the two selects lose their labels (the tooltips stay):
+   about 1240 px, one row down to 1280 px. Re-measure after adding toolbar buttons. */
+@media (max-width: 1659px) {
   .toolbar .tb-group {
     padding-right: 5px;
+  }
+  .toolbar .btn {
+    padding: 0 8px;
+  }
+  .toolbar .btn.toggle > svg {
+    display: none;
   }
   .toolbar .tb-collapse {
     padding: 0 7px;
   }
   .tb-collapse .tb-label {
     display: none;
+  }
+}
+
+@media (max-width: 1359px) {
+  .toolbar .field .tb-label {
+    display: none;
+  }
+  .toolbar .seg button {
+    padding: 0 6px;
   }
 }
 
