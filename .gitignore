@@ -1,0 +1,13 @@
+node_modules/
+dist/
+*.log
+*.tsbuildinfo
+.DS_Store
+
+# models and exports stay local (often proprietary, and large)
+*.[fF][bB][xX]
+*.[gG][lL][bB]
+*.[gG][lL][tT][fF]
+*.[sS][tT][lL]
+*.[pP][lL][yY]
+*.[oO][bB][jJ]

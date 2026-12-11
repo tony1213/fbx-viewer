@@ -1,0 +1,27 @@
+{
+  "name": "fbx-viewer",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "description": "浏览器端 FBX 模型查看器（本地运行，文件不出本机）：大网格、测量、剖切、标注、减面导出、厚度与偏差分析",
+  "scripts": {
+    "dev": "vite",
+    "build": "npm run typecheck && vite build",
+    "start": "vite build && vite preview --open",
+    "test": "vitest run",
+    "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.node.json"
+  },
+  "dependencies": {
+    "fflate": "^0.8.3",
+    "meshoptimizer": "^1.1.1",
+    "three": "^0.187.0",
+    "three-mesh-bvh": "^0.9.18"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.2",
+    "@types/three": "^0.187.0",
+    "typescript": "^7.0.2",
+    "vite": "^8.3.8",
+    "vitest": "^5.1.1"
+  }
+}

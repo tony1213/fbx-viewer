@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="description" content="在浏览器中查看 FBX 模型：顶点色、MatCap、线框、测量、剖切、标注、减面导出与网格分析。文件只在本机解析。" />
+    <title>FBX 查看器</title>
+    <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+  </head>
+  <body>
+    <div id="app" class="no-model">
+      <header class="toolbar">
+        <div class="tb-group">
+          <button class="btn primary" data-action="open" title="打开 FBX 文件（也可以直接拖入窗口；贴图可以一起选）">
+            <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2.5 5.5a1 1 0 0 1 1-1h4l1.5 1.8h7.5a1 1 0 0 1 1 1v8.2a1 1 0 0 1-1 1h-13a1 1 0 0 1-1-1z" /></svg>
+            打开文件
+          </button>
+          <input type="file" id="file-input" accept=".fbx,.FBX,.png,.jpg,.jpeg,.tga,.bmp,.webp,.gif" multiple hidden />
+          <button class="btn tb-collapse" data-action="open-url" title="粘贴模型文件的网址打开" aria-label="打开链接">
+            <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M8.3 10.8a4.2 4.2 0 0 0 6.3.5l2.5-2.5a4.2 4.2 0 0 0-5.9-5.9l-1.4 1.4M11.7 9.2a4.2 4.2 0 0 0-6.3-.5l-2.5 2.5a4.2 4.2 0 0 0 5.9 5.9l1.4-1.4" /></svg>
+            <span class="tb-label">打开链接</span>
+          </button>
+        </div>
+
+        <div class="tb-group" data-needs-model>
+          <button class="btn" data-action="fit" title="适应窗口 (F)">
+            <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 7V3h4M13 3h4v4M17 13v4h-4M7 17H3v-4" /></svg>
+            适应
+          </button>
+          <div class="seg" role="group" aria-label="标准视图">
+            <button data-view="front" title="前视 (1)">前</button>
+            <button data-view="back" title="后视 (2)">后</button>
+            <button data-view="left" title="左视 (3)">左</button>
+            <button data-view="right" title="右视 (4)">右</button>
+            <button data-view="top" title="上视 (5)">上</button>
+            <button data-view="bottom" title="下视 (6)">下</button>
+            <button data-view="iso" title="等轴测 (7)">轴测</button>
+          </div>
+          <label class="field" title="模型中朝上的坐标轴（默认取自文件）">
+            上方向
+            <select id="up-axis">
+              <option value="+Y">+Y</option>
+              <option value="-Y">−Y</option>
+              <option value="+Z">+Z</option>
+              <option value="-Z">−Z</option>
+              <option value="+X">+X</option>
+              <option value="-X">−X</option>
+            </select>
+          </label>
+          <button class="btn toggle" data-action="projection" title="切换透视 / 正交投影 (P)">正交</button>
+        </div>
+
+        <div class="tb-group" data-needs-model>
+          <label class="field" title="着色方式 (S 切换)">
+            显示
+            <select id="shading">
+              <option value="original">原色</option>
+              <option value="clay">黏土</option>
+              <option value="matcap-clay">MatCap 黏土</option>
+              <option value="matcap-wax">MatCap 红蜡</option>
+              <option value="matcap-porcelain">MatCap 白瓷</option>
+              <option value="normal">法线</option>
+            </select>
+          </label>
+          <button class="btn toggle" data-action="wireframe" title="叠加显示三角网格线 (W)">线框</button>
+          <button class="btn toggle" data-action="xray" title="整体半透明，看到内部 (X)">X 光</button>
+          <button class="btn toggle" data-action="backface" title="把背面（法线朝里的面）标成红色 (B)">背面</button>
+        </div>
+
+        <div class="tb-group" data-needs-model>
+          <button class="btn" data-action="screenshot" title="把当前视图保存为 PNG 图片">截图</button>
+        </div>
+
+        <div class="tb-spacer"></div>
+        <button class="btn ghost" data-action="help" title="鼠标操作与快捷键">帮助</button>
+      </header>
+
+      <aside class="panel left" aria-label="场景">
+        <div class="panel-head">
+          <span class="panel-title">场景</span>
+          <div class="panel-actions">
+            <button class="icon-btn" data-action="expand-all" title="全部展开">
+              <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M6 8l4 4 4-4" /></svg>
+            </button>
+            <button class="icon-btn" data-action="collapse-all" title="全部折叠">
+              <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M8 6l4 4-4 4" /></svg>
+            </button>
+            <button class="icon-btn" data-action="show-all" title="全部显示 (Shift+H)">
+              <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M1.5 10S5 4.5 10 4.5 18.5 10 18.5 10 15 15.5 10 15.5 1.5 10 1.5 10z" /><circle cx="10" cy="10" r="2.5" /></svg>
+            </button>
+          </div>
+        </div>
+        <div class="search">
+          <input id="tree-search" type="search" placeholder="搜索节点名称…" autocomplete="off" />
+        </div>
+        <div id="tree" class="tree" role="tree"></div>
+      </aside>
+
+      <main id="viewport">
+        <div id="empty-state" class="empty-state">
+          <div class="empty-card">
+            <svg viewBox="0 0 64 64" aria-hidden="true"><path d="M32 6 54 18v28L32 58 10 46V18zM10 18l22 12 22-12M32 30v28" /></svg>
+            <h1>拖入 FBX 文件</h1>
+            <p>或点击左上角「打开文件」。支持二进制和 ASCII FBX（2011 及以后的版本），几百 MB 的雕刻模型也可以。</p>
+            <p>带外部贴图的模型，把贴图文件和 FBX 一起拖进来。</p>
+            <p class="muted">文件只在本机浏览器内解析，不会上传到任何地方。</p>
+            <div class="empty-actions">
+              <button class="btn primary" data-action="open">选择文件</button>
+              <button class="btn" data-action="open-url">打开链接</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="drop-overlay" class="drop-overlay" hidden><div>松开鼠标即可打开</div></div>
+
+        <form id="url-panel" class="float-panel url-panel" hidden>
+          <div class="float-head">打开链接<button type="button" class="icon-btn" data-action="close-url" title="关闭 (Esc)">✕</button></div>
+          <div class="row">
+            <input type="text" id="url-input" inputmode="url" placeholder="https://example.com/model.fbx" autocomplete="off" spellcheck="false" aria-label="模型文件的网址" />
+            <button type="submit" class="btn primary">打开</button>
+          </div>
+          <p id="url-error" class="url-error" role="alert" hidden></p>
+          <p class="url-note">浏览器直接从该网址下载文件，模型同样只在本机解析。文件所在的服务器需要允许跨域访问（CORS），飞书和网盘的链接不行。打开后，地址栏里的网址可以直接发给别人。</p>
+        </form>
+
+        <div id="loading" class="loading" hidden>
+          <div class="loading-card">
+            <div class="loading-file" id="loading-file"></div>
+            <div class="loading-stage" id="loading-stage"></div>
+            <div class="progress"><div class="progress-bar"></div></div>
+            <div class="loading-foot">
+              <span id="loading-time" class="muted"></span>
+              <button class="btn" data-action="cancel-load">取消</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="toast" class="toast" role="alert" hidden>
+          <span id="toast-text"></span>
+          <button class="icon-btn" data-action="close-toast" title="关闭">✕</button>
+        </div>
+
+        <div id="help-panel" class="float-panel help" hidden>
+          <div class="float-head">鼠标与快捷键<button class="icon-btn" data-action="help" title="关闭">✕</button></div>
+          <table>
+            <tr><td>左键拖动</td><td>自由旋转（绕按下处的点）</td></tr>
+            <tr><td>右键 / 中键拖动</td><td>平移</td></tr>
+            <tr><td>滚轮</td><td>以光标处为中心缩放</td></tr>
+            <tr><td>单击</td><td>选中节点</td></tr>
+            <tr><td>双击</td><td>把该点移到画面中央</td></tr>
+            <tr><td>F</td><td>适应窗口</td></tr>
+            <tr><td>Z</td><td>缩放到选中节点</td></tr>
+            <tr><td>1 – 7</td><td>前 / 后 / 左 / 右 / 上 / 下 / 轴测</td></tr>
+            <tr><td>H / Shift+H</td><td>隐藏选中 / 全部显示</td></tr>
+            <tr><td>I</td><td>仅显示选中</td></tr>
+            <tr><td>S</td><td>切换着色方式</td></tr>
+            <tr><td>W / X / B</td><td>线框 / X 光 / 背面</td></tr>
+            <tr><td>P</td><td>透视与正交</td></tr>
+            <tr><td>Esc</td><td>取消当前操作 / 清除选择</td></tr>
+          </table>
+          <label class="check help-option"><input type="checkbox" id="lod-toggle" checked /> 大模型旋转时显示简化代理（更流畅）</label>
+        </div>
+      </main>
+
+      <aside class="panel right" aria-label="属性">
+        <section class="card">
+          <h2>选中对象</h2>
+          <div id="selection-info" class="info"><p class="muted">在模型或场景树中单击选择。</p></div>
+        </section>
+        <section class="card">
+          <h2>模型</h2>
+          <div id="model-info" class="info"><p class="muted">尚未打开文件。</p></div>
+        </section>
+      </aside>
+
+      <footer class="statusbar">
+        <span id="status-hint">左键旋转 · 右键平移 · 滚轮缩放 · 双击居中</span>
+        <span id="status-stats"></span>
+      </footer>
+    </div>
+
+    <div id="context-menu" class="context-menu" hidden></div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
