@@ -83,6 +83,14 @@
         </div>
 
         <div class="tb-group" data-needs-model>
+          <button class="btn toggle" data-action="process" title="减面、变换（居中 / 旋转 / 镜像 / 缩放）、按剖切面裁切">
+            <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 15.5 8 4l4.5 8 2-3.5 3 7zM3 15.5h14.5" /></svg>
+            处理
+          </button>
+          <button class="btn toggle" data-action="export" title="导出为 GLB / STL / PLY / OBJ">
+            <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 3v9.5M6.2 8.8 10 12.6l3.8-3.8M3.5 13.5v2.5a1 1 0 0 0 1 1h11a1 1 0 0 0 1-1v-2.5" /></svg>
+            导出
+          </button>
           <button class="btn" data-action="screenshot" title="把当前视图保存为 PNG 图片（含测量和标注的文字）">截图</button>
         </div>
 
@@ -229,6 +237,109 @@
           </div>
           <input type="file" id="landmark-file" accept=".json,application/json" hidden />
         </section>
+        <section class="card" id="process-card" hidden>
+          <h2>
+            网格处理
+            <span class="btn-row tight">
+              <button class="btn small" data-action="edit-undo" id="edit-undo" title="撤销上一次减面或裁切" disabled>撤销</button>
+              <button class="btn small" data-action="edit-restore" id="edit-restore" title="回到文件里的原始网格（变换不受影响）" disabled>恢复原始</button>
+            </span>
+          </h2>
+          <div id="edit-state" class="info edit-state"></div>
+
+          <h3>减面</h3>
+          <div class="row">
+            <span class="label">目标</span>
+            <input type="number" id="simplify-target" min="4" step="1000" aria-label="目标三角面数" />
+            <span class="muted">面</span>
+          </div>
+          <div class="row-wrap presets" id="simplify-presets"></div>
+          <label class="check" title="颜色变化处（唇线、眉毛、绘制的边界）保留得更好，耗时约多一半"><input type="checkbox" id="simplify-colors" checked /> 保留颜色细节</label>
+          <label class="check" title="开放的边缘（没有封闭的洞口、外轮廓）保持原样"><input type="checkbox" id="simplify-border" /> 锁定开放边界</label>
+          <div class="btn-row">
+            <button class="btn primary small" data-action="simplify" id="simplify-run">开始减面</button>
+            <button class="btn small" data-action="simplify-cancel" id="simplify-cancel" hidden>取消</button>
+          </div>
+          <div id="simplify-status" class="info task-status"></div>
+
+          <h3>变换</h3>
+          <div class="row">
+            <span class="label">居中</span>
+            <button class="btn small" data-action="xf-center" title="把包围盒中心移到原点">包围盒中心</button>
+            <button class="btn small" data-action="xf-ground" title="把底面中心移到原点（模型立在地面上）">底面中心</button>
+          </div>
+          <div class="row">
+            <span class="label">旋转</span>
+            <div class="rot-grid" role="group" aria-label="旋转 90 度">
+              <span>X</span><button class="btn small" data-action="xf-rot" data-axis="x" data-deg="-90">−90°</button><button class="btn small" data-action="xf-rot" data-axis="x" data-deg="90">+90°</button>
+              <span>Y</span><button class="btn small" data-action="xf-rot" data-axis="y" data-deg="-90">−90°</button><button class="btn small" data-action="xf-rot" data-axis="y" data-deg="90">+90°</button>
+              <span>Z</span><button class="btn small" data-action="xf-rot" data-axis="z" data-deg="-90">−90°</button><button class="btn small" data-action="xf-rot" data-axis="z" data-deg="90">+90°</button>
+            </div>
+          </div>
+          <div class="row">
+            <span class="label">镜像</span>
+            <button class="btn small" data-action="xf-mirror" data-axis="x" title="左右翻转（沿 X 方向）">X</button>
+            <button class="btn small" data-action="xf-mirror" data-axis="y" title="沿 Y 方向翻转">Y</button>
+            <button class="btn small" data-action="xf-mirror" data-axis="z" title="沿 Z 方向翻转">Z</button>
+          </div>
+          <div class="row">
+            <span class="label">缩放</span>
+            <input type="number" id="xf-scale" value="1" min="0.0001" step="0.1" aria-label="缩放倍数" />
+            <span class="muted">倍</span>
+            <button class="btn small" data-action="xf-scale">应用</button>
+          </div>
+          <div class="row">
+            <span class="label"></span>
+            <button class="btn small" data-action="xf-reset" id="xf-reset" disabled>重置变换</button>
+            <span id="xf-state" class="muted"></span>
+          </div>
+
+          <h3>裁切</h3>
+          <p class="muted small-note" id="crop-hint"></p>
+          <label class="check" title="切开处补上平面，封闭的模型裁切后仍然封闭（3D 打印需要）"><input type="checkbox" id="crop-cap" checked /> 封闭切口</label>
+          <div class="btn-row">
+            <button class="btn small" data-action="crop" id="crop-run" disabled>按剖切面裁切</button>
+          </div>
+        </section>
+
+        <section class="card" id="export-card" hidden>
+          <h2>导出<button class="icon-btn" data-action="export" title="关闭">✕</button></h2>
+          <div class="row">
+            <span class="label">格式</span>
+            <div class="seg small" id="export-format" role="group" aria-label="导出格式">
+              <button data-format="glb">GLB</button>
+              <button data-format="stl">STL</button>
+              <button data-format="ply">PLY</button>
+              <button data-format="obj">OBJ</button>
+            </div>
+          </div>
+          <p class="muted small-note" id="export-note"></p>
+          <div class="row" id="export-unit-row">
+            <span class="label">单位</span>
+            <select id="export-unit" aria-label="导出单位">
+              <option value="mm">毫米（mm）</option>
+              <option value="cm">厘米（cm）</option>
+              <option value="m">米（m）</option>
+              <option value="in">英寸（in）</option>
+            </select>
+          </div>
+          <div class="row" id="export-up-row">
+            <span class="label">朝上</span>
+            <select id="export-up" aria-label="导出坐标的朝上方向">
+              <option value="keep">保持文件坐标</option>
+              <option value="+Y">+Y 朝上</option>
+              <option value="+Z">+Z 朝上（3D 打印常用）</option>
+            </select>
+          </div>
+          <label class="check" id="export-colors-row"><input type="checkbox" id="export-colors" checked /> 顶点色</label>
+          <div id="export-summary" class="info"></div>
+          <div class="btn-row">
+            <button class="btn primary small" data-action="export-run" id="export-run">导出文件</button>
+            <button class="btn small" data-action="export-cancel" id="export-cancel" hidden>取消</button>
+          </div>
+          <div id="export-status" class="info task-status"></div>
+        </section>
+
         <section class="card">
           <h2>选中对象</h2>
           <div id="selection-info" class="info"><p class="muted">在模型或场景树中单击选择。</p></div>

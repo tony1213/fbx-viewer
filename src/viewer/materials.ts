@@ -13,7 +13,18 @@ export const SHADINGS: Shading[] = ['original', 'clay', 'matcap-clay', 'matcap-w
 export const backface = {
   uBackColor: { value: new THREE.Color(0xd7263d) },
   uBackMix: { value: 0 },
+  /** 1: tint every back face (finding flipped faces); 0: only where the inside shows (folds of the surface excepted) */
+  uBackStrict: { value: 0 },
 };
+
+/**
+ * A back face whose smooth normal still faces the eye is a fold in the surface (simplified sculpts have a few in every
+ * thousand triangles), not a view of the inside: it is shaded like its neighbours instead of with a flipped normal.
+ */
+const NORMAL_BEGIN = THREE.ShaderChunk.normal_fragment_begin.replace(
+  'normal *= faceDirection;',
+  'normal *= faceDirection;\n\t\tif ( ! gl_FrontFacing && dot( normal, vToEye ) < 0.0 ) { normal = - normal; bvInside = false; }',
+);
 
 /** back-face tint for the highlight toggle */
 export const BACK_HIGHLIGHT = 0.78;
@@ -25,15 +36,22 @@ const SECTION_CAP = 0xa7b8d4;
 export function setBackTint(mode: 'off' | 'highlight' | 'section'): void {
   backface.uBackColor.value.set(mode === 'section' ? SECTION_CAP : BACK_RED);
   backface.uBackMix.value = mode === 'section' ? 0.9 : mode === 'highlight' ? BACK_HIGHLIGHT : 0;
+  backface.uBackStrict.value = mode === 'highlight' ? 1 : 0;
 }
 
 function onBeforeCompile(shader: THREE.WebGLProgramParametersWithUniforms): void {
   shader.uniforms.uBackColor = backface.uBackColor;
   shader.uniforms.uBackMix = backface.uBackMix;
-  const fs = shader.fragmentShader.replace('void main() {', 'uniform vec3 uBackColor;\nuniform float uBackMix;\nvoid main() {');
+  shader.uniforms.uBackStrict = backface.uBackStrict;
+  shader.vertexShader = shader.vertexShader
+    .replace('void main() {', 'varying vec3 vToEye;\nvoid main() {')
+    .replace('#include <project_vertex>', '#include <project_vertex>\n\tvToEye = - mvPosition.xyz;');
+  const fs = shader.fragmentShader
+    .replace('void main() {', 'uniform vec3 uBackColor;\nuniform float uBackMix;\nuniform float uBackStrict;\nvarying vec3 vToEye;\nvoid main() {\n\tbool bvInside = ! gl_FrontFacing;')
+    .replace('#include <normal_fragment_begin>', NORMAL_BEGIN);
   // the last brace closes main(): tint after everything else (tone mapping and colour space included)
   const end = fs.lastIndexOf('}');
-  shader.fragmentShader = `${fs.slice(0, end)}\tif ( ! gl_FrontFacing ) gl_FragColor.rgb = mix( gl_FragColor.rgb, uBackColor, uBackMix );\n${fs.slice(end)}`;
+  shader.fragmentShader = `${fs.slice(0, end)}\tif ( uBackStrict > 0.5 ? ! gl_FrontFacing : bvInside ) gl_FragColor.rgb = mix( gl_FragColor.rgb, uBackColor, uBackMix );\n${fs.slice(end)}`;
 }
 
 function prepare<T extends THREE.Material>(m: T): T {
@@ -289,6 +307,15 @@ export class MaterialSet {
       }),
     );
     if (this.missingTextures.length) this.onChange();
+  }
+
+  /** The image of texture `i` as stored (embedded, or the file picked with the FBX), for exports. */
+  async textureBytes(i: number): Promise<Uint8Array | null> {
+    const t = this.result.textures[i];
+    if (!t) return null;
+    if (t.content?.byteLength) return t.content;
+    const f = this.files.get(baseName(t.fileName)) ?? this.files.get(baseName(t.relativeFileName));
+    return f ? new Uint8Array(await f.arrayBuffer()) : null;
   }
 
   /** Section planes apply to every material of the model. */

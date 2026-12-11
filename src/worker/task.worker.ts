@@ -1,6 +1,7 @@
 /// <reference lib="webworker" />
 import { uniqueEdges } from '../core/analysis/edges';
 import { buildBvh } from '../core/bvh';
+import { simplifyChunk } from '../core/edit/simplify';
 import { buildProxy } from '../core/lod';
 import type { Task, TaskResponse } from './tasks';
 
@@ -29,6 +30,10 @@ async function run(task: Task): Promise<[unknown, Transferable[]]> {
     case 'edges': {
       const { pairs } = uniqueEdges(task.index, task.vertexCount);
       return [{ pairs }, [pairs.buffer]];
+    }
+    case 'simplify': {
+      const r = await simplifyChunk(task.chunk);
+      return [r, [r.index.buffer]];
     }
   }
 }

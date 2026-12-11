@@ -8,12 +8,14 @@ import { downloadModel, fileNameOf, pageAddress, resolveModelUrl, type DownloadP
 import { loadSettings, saveSettings, saveUnit, savedUnit } from './settings';
 import { runTask, type TaskHandle } from './tasks';
 import { $, esc, fmtInt, fmtSize, fmtSeconds } from './ui/dom';
+import { ExportPanel } from './ui/export-panel';
 import { InfoPanel, sizeText } from './ui/info-panel';
+import { ProcessPanel } from './ui/process';
 import { Tools } from './ui/tools';
 import { SceneTree } from './ui/tree';
 import { screenshot } from './viewer/export';
 import { setBackTint, SHADINGS, type Shading } from './viewer/materials';
-import { Model, type GeometryEntry, type NodeInfo } from './viewer/model';
+import { Model, type NodeInfo } from './viewer/model';
 import { pick } from './viewer/picking';
 import { Viewer, type UpAxis, type ViewName } from './viewer/viewer';
 import type { Stage, StageInfo } from './worker/protocol';
@@ -67,6 +69,9 @@ class App {
   private readonly info: InfoPanel;
   /** measuring, section and landmarks */
   readonly tools: Tools;
+  /** simplify, placement, crop */
+  readonly process: ProcessPanel;
+  readonly exporter: ExportPanel;
   model: Model | null = null;
   private baseName = 'model';
   private loadTimer = 0;
@@ -132,6 +137,20 @@ class App {
       syncToolbar: () => this.syncToolbar(),
     });
     this.updateBackTint();
+    this.process = new ProcessPanel(this.viewer, {
+      toast: (message, kind, timeout) => this.showToast(message, kind, timeout),
+      afterEdit: () => this.afterEdit(),
+      afterTransform: () => this.afterTransform(),
+      section: () => this.tools.section,
+      closeSection: () => {
+        if (this.tools.section?.enabled) this.tools.toggleSection();
+      },
+      syncToolbar: () => this.syncToolbar(),
+    });
+    this.exporter = new ExportPanel(this.viewer, {
+      toast: (message, kind, timeout) => this.showToast(message, kind, timeout),
+      syncToolbar: () => this.syncToolbar(),
+    });
 
     this.tree = new SceneTree($('#tree'), {
       select: (n) => this.select(n, 'tree'),
@@ -282,6 +301,8 @@ class App {
 
     this.tree.setModel(model);
     this.tools.setModel(model);
+    this.process.setModel(model);
+    this.exporter.setModel(model);
     this.el.search.value = '';
     this.info.showSelection(model, null);
     this.bg = { proxy: '', bvh: '', edges: '' };
@@ -301,21 +322,23 @@ class App {
     return v.viewDirection('front').multiplyScalar(1).addScaledVector(v.viewDirection('right'), 0.5).addScaledVector(v.viewDirection('top'), 0.3).normalize();
   }
 
-  private updateStatus(): void {
+  updateStatus(): void {
     const model = this.model;
     if (!model) {
       this.el.statusStats.textContent = '';
       return;
     }
-    const s = model.result.stats;
     const box = model.boxOf(model.tree, false);
-    this.el.statusStats.textContent = `${fmtInt(s.meshNodes)} 个网格 · ${fmtInt(s.triangles)} 个三角面${box.isEmpty() ? '' : ` · ${sizeText(model, box)}`}`;
+    const edited = model.edited ? '（已编辑）' : '';
+    this.el.statusStats.textContent = `${fmtInt(model.result.stats.meshNodes)} 个网格 · ${fmtInt(model.totals.triangles)} 个三角面${edited}${box.isEmpty() ? '' : ` · ${sizeText(model, box)}`}`;
   }
 
   private disposeModel(): void {
     for (const t of this.tasks) t.cancel();
     this.tasks.clear();
     this.tools.setModel(null);
+    this.process.setModel(null);
+    this.exporter.setModel(null);
     this.model?.dispose();
     this.model = null;
     this.tree.setModel(null);
@@ -387,63 +410,101 @@ class App {
     this.info.setBackground([this.bg.proxy, this.bg.bvh, this.bg.edges].filter(Boolean).join('<br>'));
   }
 
-  private startBackground(model: Model): void {
+  /**
+   * Derives what the shown meshes still lack: interaction proxies, BVHs (and wireframe edges when shown). Runs after
+   * loading and after every edit; a newer run cancels the jobs of the one before.
+   */
+  startBackground(model: Model): void {
+    for (const t of this.tasks) t.cancel();
+    this.tasks.clear();
     this.backgroundDone = this.runBackground(model).catch((e) => {
       if (!(e instanceof CancelledError) && this.model === model) this.showError(e);
     });
   }
 
   private async runBackground(model: Model): Promise<void> {
-    const total = model.result.stats.triangles;
+    const total = model.totals.triangles;
     if (total >= LOD_MIN_TRIANGLES) await this.buildProxies(model, total);
+    else if (!model.hasProxy) this.setBg('proxy', '');
     await this.buildBvhs(model);
+    if (model.wireframe) await this.buildEdges(model);
   }
 
   private async buildProxies(model: Model, total: number): Promise<void> {
     const ratio = PROXY_BUDGET / total;
-    const big = model.geometries.filter((e) => e.data.stats.triangles * ratio < e.data.stats.triangles * 0.6 && e.data.stats.triangles > 50_000);
+    const big = model.geometries.filter((e) => !e.proxy && e.data.stats.triangles * ratio < e.data.stats.triangles * 0.6 && e.data.stats.triangles > 50_000);
     if (!big.length) return;
     const start = performance.now();
-    let done = 0;
-    for (const e of big) {
+    for (const [i, e] of big.entries()) {
       if (this.model !== model) return;
-      this.setBg('proxy', `交互代理：生成中（${done + 1}/${big.length}）…`);
-      const d = e.data;
+      this.setBg('proxy', `交互代理：生成中（${i + 1}/${big.length}）…`);
+      const { data: d, geometry } = e;
       const r = await this.track(
         runTask({ kind: 'proxy', position: d.position, index: d.index, groups: d.groups, targetTriangles: Math.max(2000, Math.round(d.stats.triangles * ratio)) }),
       );
       if (this.model !== model) return;
-      model.setProxy(e, r.index, r.groups, r.edges);
-      done += r.index.length / 3;
+      model.setProxy(e, geometry, r.index, r.groups, r.edges);
     }
-    this.setBg('proxy', `交互代理：${fmtInt(done)} 面（${fmtSeconds(performance.now() - start)}）`);
+    const proxied = model.geometries.reduce((s, e) => s + (e.proxy ? e.proxy.index!.count / 3 : 0), 0);
+    this.setBg('proxy', `交互代理：${fmtInt(proxied)} 面（${fmtSeconds(performance.now() - start)}）`);
     this.viewer.requestRender();
   }
 
   private async buildBvhs(model: Model): Promise<void> {
     const start = performance.now();
-    const list = [...model.geometries].sort((a, b) => b.data.stats.triangles - a.data.stats.triangles);
-    const totalTris = list.reduce((s, e) => s + e.data.stats.triangles, 0) || 1;
-    let doneTris = 0;
-    for (const e of list) {
-      if (this.model !== model) return;
-      const tris = e.data.stats.triangles;
-      const report = (p: number) => this.setBg('bvh', `拾取加速：建立中 ${Math.round(((doneTris + p * tris) / totalTris) * 100)}%`);
-      report(0);
-      if (tris <= SMALL_TRIANGLES) {
-        // small meshes: build right here between frames
-        await new Promise((r) => setTimeout(r, 0));
+    const list = model.geometries.filter((e) => !e.geometry.boundsTree && e.data.index.length).sort((a, b) => b.data.stats.triangles - a.data.stats.triangles);
+    if (list.length) {
+      const totalTris = list.reduce((s, e) => s + e.data.stats.triangles, 0) || 1;
+      let doneTris = 0;
+      for (const e of list) {
         if (this.model !== model) return;
-        e.geometry.boundsTree = new MeshBVH(e.geometry, { indirect: true, verbose: false });
-      } else {
-        const r = await this.track(runTask({ kind: 'bvh', position: e.data.position, index: e.data.index }, { onProgress: report }));
-        if (this.model !== model) return;
-        model.setBvh(e, r);
+        const { data, geometry } = e;
+        const tris = data.stats.triangles;
+        const report = (p: number) => this.setBg('bvh', `拾取加速：建立中 ${Math.round(((doneTris + p * tris) / totalTris) * 100)}%`);
+        report(0);
+        if (tris <= SMALL_TRIANGLES) {
+          // small meshes: build right here between frames
+          await new Promise((r) => setTimeout(r, 0));
+          if (this.model !== model || e.geometry !== geometry) return;
+          geometry.boundsTree = new MeshBVH(geometry, { indirect: true, verbose: false });
+        } else {
+          const r = await this.track(runTask({ kind: 'bvh', position: data.position, index: data.index }, { onProgress: report }));
+          if (this.model !== model) return;
+          model.setBvh(e, geometry, r);
+        }
+        doneTris += tris;
       }
-      doneTris += tris;
+      this.setBg('bvh', `拾取加速：已就绪（${fmtSeconds(performance.now() - start)}）`);
     }
-    this.setBg('bvh', `拾取加速：已就绪（${fmtSeconds(performance.now() - start)}）`);
-    this.tools.onBvhReady();
+    if (model.bvhReady) this.tools.onBvhReady();
+    this.process.render();
+  }
+
+  /** The meshes changed (simplify, crop, undo): derive again what they need, refresh what shows them. */
+  private afterEdit(): void {
+    const model = this.model;
+    if (!model) return;
+    this.startBackground(model);
+    this.tools.refresh();
+    this.info.showModel(model);
+    this.info.refreshSelection();
+    this.updateStatus();
+    this.process.render();
+    this.exporter.render();
+    this.viewer.requestRender();
+  }
+
+  /** The user's placement of the model changed (centre, rotate, mirror, scale). */
+  private afterTransform(): void {
+    const model = this.model;
+    if (!model) return;
+    this.viewer.setBounds(model.boxOf(model.tree, false));
+    this.tools.refresh();
+    this.info.showModel(model);
+    this.info.refreshSelection();
+    this.updateStatus();
+    this.exporter.render();
+    this.viewer.requestRender();
   }
 
   /** Full-resolution wireframe edges, computed the first time the wireframe is shown. */
@@ -454,11 +515,12 @@ class App {
     for (const e of missing) {
       if (this.model !== model) return;
       this.setBg('edges', `线框：计算中（${model.geometries.length - model.missingEdges().length + 1}/${model.geometries.length}）…`);
+      const { data, geometry } = e;
       let pairs: Uint32Array;
-      if (e.data.stats.triangles <= SMALL_TRIANGLES) pairs = uniqueEdges(e.data.index, e.data.position.length / 3).pairs;
-      else pairs = (await this.track(runTask({ kind: 'edges', index: e.data.index, vertexCount: e.data.position.length / 3 }))).pairs;
+      if (data.stats.triangles <= SMALL_TRIANGLES) pairs = uniqueEdges(data.index, data.position.length / 3).pairs;
+      else pairs = (await this.track(runTask({ kind: 'edges', index: data.index, vertexCount: data.position.length / 3 }))).pairs;
       if (this.model !== model) return;
-      model.setEdges(e as GeometryEntry, pairs);
+      model.setEdges(e, geometry, pairs);
       this.viewer.requestRender();
     }
     const edges = model.geometries.reduce((s, e) => s + (e.edges?.index?.count ?? 0) / 2, 0);
@@ -472,7 +534,7 @@ class App {
   private bindToolbar(): void {
     document.addEventListener('click', (e) => {
       const btn = (e.target as Element).closest<HTMLElement>('[data-action]');
-      if (btn) this.runAction(btn.dataset.action!);
+      if (btn && !(btn as HTMLButtonElement).disabled) this.runAction(btn.dataset.action!, btn);
     });
     document.querySelectorAll<HTMLElement>('[data-view]').forEach((b) => b.addEventListener('click', () => this.setView(b.dataset.view as ViewName)));
     this.el.upAxis.addEventListener('change', () => this.setUpAxis(this.el.upAxis.value as UpAxis));
@@ -489,7 +551,7 @@ class App {
     this.el.search.addEventListener('input', () => this.tree.setFilter(this.el.search.value));
   }
 
-  private runAction(action: string): void {
+  private runAction(action: string, el: HTMLElement): void {
     switch (action) {
       case 'open':
         this.el.fileInput.click();
@@ -525,7 +587,7 @@ class App {
       case 'close-toast':
         return this.hideToast();
       default:
-        this.tools.runAction(action);
+        if (!this.tools.runAction(action) && !this.process.runAction(action, el)) this.exporter.runAction(action);
     }
   }
 
@@ -538,6 +600,10 @@ class App {
     set('measure', this.tools.active === 'measure');
     set('landmarks', this.tools.active === 'landmarks');
     set('section', !!this.tools.section?.enabled);
+    set('process', !!this.process?.open);
+    set('export', !!this.exporter?.open);
+    // the crop button follows the section
+    this.process?.render();
     this.el.upAxis.value = this.viewer.upAxis;
     this.el.shading.value = this.settings.shading;
     this.el.lodToggle.checked = this.settings.lod;
@@ -593,6 +659,8 @@ class App {
     this.info.refreshSelection();
     this.updateStatus();
     this.tools.refresh();
+    this.process.render();
+    this.exporter.render();
   }
 
   // ---------------------------------------------------------------------------
@@ -671,6 +739,8 @@ class App {
     this.tree.refresh();
     this.info.refreshSelection();
     this.tools.refresh();
+    this.process.render();
+    this.exporter.render();
     this.viewer.requestRender();
   }
 

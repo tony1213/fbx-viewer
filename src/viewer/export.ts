@@ -7,7 +7,8 @@ export function download(blob: Blob, fileName: string): void {
   document.body.appendChild(a);
   a.click();
   a.remove();
-  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+  // the download reads the blob after the click: big files need a while
+  setTimeout(() => URL.revokeObjectURL(a.href), 120_000);
 }
 
 function roundRect(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, r: number): void {

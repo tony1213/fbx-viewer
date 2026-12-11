@@ -21,11 +21,30 @@ export interface NodeInfo {
   visible: boolean;
 }
 
-/** One geometry of the file, shared by every node that draws it. */
-export interface GeometryEntry {
-  index: number;
+/** A version of a geometry's mesh with what was derived from it (its BVH sits on `geometry.boundsTree`). */
+export interface MeshState {
   data: MeshData;
   geometry: THREE.BufferGeometry;
+  proxy: THREE.BufferGeometry | null;
+  proxyVertices: Uint32Array | null;
+  edges: THREE.BufferGeometry | null;
+  proxyEdges: THREE.BufferGeometry | null;
+}
+
+/** An edit (simplify, crop) of some geometries, with what they were before it. */
+export interface EditStep {
+  label: string;
+  before: Map<GeometryEntry, MeshState>;
+}
+
+/** at most this many edits can be undone (each may hold a full mesh) */
+const MAX_UNDO = 4;
+
+/** One geometry of the file, shared by every node that draws it. Its fields are the version shown now. */
+export interface GeometryEntry extends MeshState {
+  index: number;
+  /** the mesh as the file has it (shown again by 恢复原始) */
+  readonly file: MeshState;
   /**
    * Coarse stand-in drawn while the view moves (big meshes only). It has its own compact vertex buffers: drawing a
    * few hundred thousand vertices scattered over a buffer of millions is several times slower on integrated GPUs.
@@ -33,8 +52,6 @@ export interface GeometryEntry {
   proxy: THREE.BufferGeometry | null;
   /** full-mesh vertex of each proxy vertex (to carry further per-vertex data, such as heat maps, over to the proxy) */
   proxyVertices: Uint32Array | null;
-  edges: THREE.BufferGeometry | null;
-  proxyEdges: THREE.BufferGeometry | null;
   records: MeshRecord[];
 }
 
@@ -114,8 +131,22 @@ export function compactAttribute(src: THREE.BufferAttribute, vertices: Uint32Arr
   return new THREE.BufferAttribute(out, k, src.normalized);
 }
 
+const newState = (data: MeshData): MeshState => ({ data, geometry: makeGeometry(data), proxy: null, proxyVertices: null, edges: null, proxyEdges: null });
+
+/** Frees what a state uploaded to the GPU; with `all`, also its BVH (the state is gone for good). */
+function releaseState(st: MeshState, all: boolean): void {
+  st.geometry.dispose();
+  st.proxy?.dispose();
+  st.edges?.dispose();
+  st.proxyEdges?.dispose();
+  if (all) st.geometry.boundsTree = undefined;
+}
+
 export class Model {
-  /** everything the file draws; user transforms (centre, rotate, mirror) go on this group */
+  /**
+   * Everything the file draws. Its matrix is the user's placement (centre, rotate, mirror, scale): only matrices,
+   * because a mirror after a rotation is no position / rotation / scale triple.
+   */
   readonly root = new THREE.Group();
   /** selection box and other helpers that follow the model */
   readonly helpers = new THREE.Group();
@@ -133,6 +164,8 @@ export class Model {
   shading: Shading = 'original';
   xray = false;
   wireframe = false;
+  /** edits that can be undone, oldest first */
+  readonly history: EditStep[] = [];
   private lowRes = false;
   private readonly selectionBox = new THREE.Box3Helper(new THREE.Box3(), 0x2f6fec);
 
@@ -145,8 +178,12 @@ export class Model {
   ) {
     this.unit = unit;
     this.root.name = fileName;
+    this.root.matrixAutoUpdate = false;
     this.materials = new MaterialSet(result, textureFiles);
-    this.geometries = result.meshes.map((data, index) => ({ index, data, geometry: makeGeometry(data), proxy: null, proxyVertices: null, edges: null, proxyEdges: null, records: [] }));
+    this.geometries = result.meshes.map((data, index) => {
+      const file = newState(data);
+      return { index, file, ...file, records: [] };
+    });
 
     this.tree = { id: 0, name: fileName, label: fileName, kind: 'Scene', depth: 0, parent: null, children: [], group: this.root, meshes: [], visible: true };
     this.nodes.push(this.tree);
@@ -195,8 +232,12 @@ export class Model {
   // derived data arriving from background tasks
   // ---------------------------------------------------------------------------
 
-  /** `index` and `edges` refer to the full mesh's vertices; the proxy gets compact copies of the vertices it uses. */
-  setProxy(entry: GeometryEntry, index: Uint32Array, groups: MeshGroup[], edges: Uint32Array): void {
+  /**
+   * `index` and `edges` refer to the full mesh's vertices; the proxy gets compact copies of the vertices it uses.
+   * Results for a mesh that is no longer shown (`geometry` replaced by an edit) are dropped: false.
+   */
+  setProxy(entry: GeometryEntry, geometry: THREE.BufferGeometry, index: Uint32Array, groups: MeshGroup[], edges: Uint32Array): boolean {
+    if (entry.geometry !== geometry) return false;
     const g = entry.geometry;
     const n = g.getAttribute('position').count;
     const remap = new Int32Array(n).fill(-1);
@@ -226,33 +267,164 @@ export class Model {
     entry.proxy = proxy;
     entry.proxyVertices = vertices;
     entry.proxyEdges = sharing(proxy, localEdges, ['position']);
+    this.saveState(entry);
+    this.attach(entry);
+    return true;
+  }
+
+  setEdges(entry: GeometryEntry, geometry: THREE.BufferGeometry, pairs: Uint32Array): boolean {
+    if (entry.geometry !== geometry) return false;
+    entry.edges = sharing(entry.geometry, pairs, ['position']);
+    this.saveState(entry);
+    this.attach(entry);
+    return true;
+  }
+
+  setBvh(entry: GeometryEntry, geometry: THREE.BufferGeometry, bvh: SerializedBvh): boolean {
+    if (entry.geometry !== geometry) return false;
+    geometry.boundsTree = MeshBVH.deserialize({ version: 1, roots: bvh.roots, index: null, indirectBuffer: bvh.indirect } as never, geometry, { setIndex: false });
+    return true;
+  }
+
+  /** The derived data lives on the entry while shown; the state objects (file, history) must see it too. */
+  private saveState(entry: GeometryEntry): void {
+    for (const st of this.statesOf(entry)) {
+      if (st.geometry !== entry.geometry) continue;
+      st.proxy = entry.proxy;
+      st.proxyVertices = entry.proxyVertices;
+      st.edges = entry.edges;
+      st.proxyEdges = entry.proxyEdges;
+    }
+  }
+
+  private statesOf(entry: GeometryEntry): MeshState[] {
+    const out = [entry.file];
+    for (const step of this.history) {
+      const st = step.before.get(entry);
+      if (st) out.push(st);
+    }
+    return out;
+  }
+
+  /** (Re)creates the meshes and lines of every node drawing `entry`, for the version it shows now. */
+  private attach(entry: GeometryEntry): void {
     for (const rec of entry.records) {
-      rec.proxy = new THREE.Mesh(entry.proxy, rec.mesh.material);
-      rec.proxy.position.copy(rec.mesh.position);
-      rec.proxyWire = new THREE.LineSegments(entry.proxyEdges, this.proxyWireMaterial);
-      rec.proxyWire.position.copy(rec.mesh.position);
-      rec.node.group.add(rec.proxy, rec.proxyWire);
+      for (const o of [rec.proxy, rec.wire, rec.proxyWire]) o?.removeFromParent();
+      rec.mesh.geometry = entry.geometry;
+      rec.mesh.position.fromArray(entry.data.origin);
+      rec.mesh.updateMatrix();
+      const place = <T extends THREE.Object3D>(o: T): T => {
+        o.position.copy(rec.mesh.position);
+        rec.node.group.add(o);
+        return o;
+      };
+      rec.proxy = entry.proxy ? place(new THREE.Mesh(entry.proxy, rec.mesh.material)) : null;
+      rec.proxyWire = entry.proxyEdges ? place(new THREE.LineSegments(entry.proxyEdges, this.proxyWireMaterial)) : null;
+      rec.wire = entry.edges ? place(new THREE.LineSegments(entry.edges, this.wireMaterial)) : null;
     }
     this.applyMaterials();
     this.applyLod();
   }
 
-  setEdges(entry: GeometryEntry, pairs: Uint32Array): void {
-    entry.edges = sharing(entry.geometry, pairs, ['position']);
-    for (const rec of entry.records) {
-      rec.wire = new THREE.LineSegments(entry.edges, this.wireMaterial);
-      rec.wire.position.copy(rec.mesh.position);
-      rec.node.group.add(rec.wire);
+  private show(entry: GeometryEntry, st: MeshState): void {
+    if (entry.geometry !== st.geometry) releaseState(entry, false);
+    Object.assign(entry, { data: st.data, geometry: st.geometry, proxy: st.proxy, proxyVertices: st.proxyVertices, edges: st.edges, proxyEdges: st.proxyEdges });
+    this.attach(entry);
+  }
+
+  // ---------------------------------------------------------------------------
+  // edits (simplify, crop) and placement
+  // ---------------------------------------------------------------------------
+
+  /** Shows edited meshes; the versions they replace are kept for 撤销 (up to MAX_UNDO edits). */
+  applyEdit(label: string, changes: Map<GeometryEntry, MeshData>): void {
+    const before = new Map<GeometryEntry, MeshState>();
+    for (const [entry, data] of changes) {
+      before.set(entry, { data: entry.data, geometry: entry.geometry, proxy: entry.proxy, proxyVertices: entry.proxyVertices, edges: entry.edges, proxyEdges: entry.proxyEdges });
+      this.show(entry, newState(data));
     }
-    this.applyLod();
+    this.history.push({ label, before });
+    while (this.history.length > MAX_UNDO) {
+      const dropped = this.history.shift()!;
+      for (const [entry, st] of dropped.before) if (!this.inUse(entry, st)) releaseState(st, true);
+    }
+    this.root.updateMatrixWorld(true);
+    this.updateSelectionBox();
   }
 
-  setBvh(entry: GeometryEntry, bvh: SerializedBvh): void {
-    entry.geometry.boundsTree = MeshBVH.deserialize({ version: 1, roots: bvh.roots, index: null, indirectBuffer: bvh.indirect } as never, entry.geometry, { setIndex: false });
+  /** Back to the meshes before the last edit; its label, or null when there was none. */
+  undo(): string | null {
+    const step = this.history.pop();
+    if (!step) return null;
+    for (const [entry, st] of step.before) {
+      const current: MeshState = { ...entry };
+      this.show(entry, st);
+      if (!this.inUse(entry, current)) releaseState(current, true);
+    }
+    this.updateSelectionBox();
+    return step.label;
   }
 
+  /** The file's own meshes again; the undo history is dropped. */
+  restoreFile(): void {
+    for (const entry of this.geometries) {
+      const current: MeshState = { ...entry };
+      if (entry.geometry !== entry.file.geometry) this.show(entry, entry.file);
+      for (const step of this.history) {
+        const st = step.before.get(entry);
+        if (st && st.geometry !== entry.file.geometry) releaseState(st, true);
+      }
+      if (current.geometry !== entry.file.geometry) releaseState(current, true);
+    }
+    this.history.length = 0;
+    this.updateSelectionBox();
+  }
+
+  /** Some mesh shows an edit. */
+  get edited(): boolean {
+    return this.geometries.some((e) => e.geometry !== e.file.geometry);
+  }
+
+  private inUse(entry: GeometryEntry, st: MeshState): boolean {
+    if (st.geometry === entry.geometry || st.geometry === entry.file.geometry) return true;
+    return this.history.some((h) => h.before.get(entry)?.geometry === st.geometry);
+  }
+
+  /** Applies `m` (in world space) after the current placement. */
+  transform(m: THREE.Matrix4): void {
+    this.root.matrix.premultiply(m);
+    this.placementChanged();
+  }
+
+  resetTransform(): void {
+    this.root.matrix.identity();
+    this.placementChanged();
+  }
+
+  get transformed(): boolean {
+    return !this.root.matrix.equals(new THREE.Matrix4());
+  }
+
+  private placementChanged(): void {
+    this.root.matrixWorldNeedsUpdate = true;
+    this.root.updateMatrixWorld(true);
+    this.updateSelectionBox();
+  }
+
+  /** Vertex and triangle totals of what is shown now (instanced geometry counted per use). */
+  get totals(): { vertices: number; triangles: number } {
+    let vertices = 0;
+    let triangles = 0;
+    for (const r of this.records) {
+      vertices += r.entry.data.stats.vertices;
+      triangles += r.entry.data.stats.triangles;
+    }
+    return { vertices, triangles };
+  }
+
+  /** Every mesh can be picked (empty ones, left by a crop, need nothing). */
   get bvhReady(): boolean {
-    return this.geometries.every((e) => !!e.geometry.boundsTree);
+    return this.geometries.every((e) => !!e.geometry.boundsTree || !e.data.index.length);
   }
 
   /** geometries still without full-resolution wireframe edges */
@@ -320,7 +492,7 @@ export class Model {
       full += e.data.stats.triangles;
       proxy += e.proxy ? e.proxy.index!.count / 3 : e.data.stats.triangles;
     }
-    const scale = this.root.scale.x || 1;
+    const scale = this.root.matrixWorld.getMaxScaleOnAxis() || 1;
     const px = (tris: number) => (edgeLength(area, tris) * scale) / Math.max(1e-12, worldPerPixel);
     this.wireMaterial.opacity = wireOpacity(px(full));
     this.proxyWireMaterial.opacity = wireOpacity(px(proxy));
@@ -441,13 +613,7 @@ export class Model {
   }
 
   dispose(): void {
-    for (const e of this.geometries) {
-      e.geometry.boundsTree = undefined;
-      e.geometry.dispose();
-      e.proxy?.dispose();
-      e.edges?.dispose();
-      e.proxyEdges?.dispose();
-    }
+    for (const e of this.geometries) for (const st of [e, ...this.statesOf(e)]) releaseState(st, true);
     this.materials.dispose();
     this.wireMaterial.dispose();
     this.proxyWireMaterial.dispose();

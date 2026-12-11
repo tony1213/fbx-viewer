@@ -93,6 +93,8 @@ export class InfoPanel {
     if (s.blendShapes) others.push(`${s.blendShapes} 个 BlendShape 通道`);
     if (s.animationCurves) others.push(`${fmtInt(s.animationCurves)} 条动画曲线`);
     const missing = model.materials.missingTextures;
+    const edited = model.edited;
+    const totals = model.totals;
     const polygons = s.polygons !== s.triangles ? `（${fmtInt(s.polygons)} 个多边形）` : '';
     const notices: string[] = [];
     if (r.unsupported.length) notices.push(`文件含${r.unsupported.join('、')}，当前只显示静态网格（绑定姿势）。`);
@@ -109,8 +111,8 @@ export class InfoPanel {
         <dt>上方向</dt><dd>${up}</dd>
         <dt>尺寸</dt><dd>${box.isEmpty() ? '—' : sizeText(model, box)}</dd>
         <dt>网格</dt><dd>${fmtInt(s.meshNodes)} 个</dd>
-        <dt>顶点</dt><dd>${fmtInt(s.vertices)}</dd>
-        <dt>三角面</dt><dd>${fmtInt(s.triangles)}${polygons}</dd>
+        <dt>顶点</dt><dd>${edited ? `${fmtInt(totals.vertices)}<span class="muted">（原始 ${fmtInt(s.vertices)}）</span>` : fmtInt(s.vertices)}</dd>
+        <dt>三角面</dt><dd>${edited ? `${fmtInt(totals.triangles)}<span class="muted">（原始 ${fmtInt(s.triangles)}）</span>` : `${fmtInt(s.triangles)}${polygons}`}</dd>
         <dt>表面积</dt><dd>${formatArea(counts.area * mm * mm)}</dd>
         <dt>属性</dt><dd>${attrs.join(' · ')}</dd>
         <dt>材质</dt><dd>${s.materials} 个${s.textures ? ` · 贴图 ${s.textures} 个${s.embeddedTextures ? `（内嵌 ${s.embeddedTextures}）` : ''}` : ''}</dd>
