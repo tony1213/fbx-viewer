@@ -1,7 +1,10 @@
 import { readFileSync } from 'node:fs';
 import { basename } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { BufferAttribute, BufferGeometry, Plane, Vector3 } from 'three';
+import { MeshBVH } from 'three-mesh-bvh';
 import { uniqueEdges } from '../src/core/analysis/edges';
+import { slice, sliceMetrics } from '../src/core/analysis/slice';
 import { buildBvh } from '../src/core/bvh';
 import type { MeshData } from '../src/core/fbx/geometry';
 import { importFbx, type ImportProgress } from '../src/core/fbx/import';
@@ -98,5 +101,33 @@ describe.skipIf(!SAMPLE)('real file (FBX_SAMPLE)', () => {
     const bvh = await time('BVH (indirect)', () => buildBvh(m.position, m.index));
     console.log(`bvh: ${mb(bvh.roots.reduce((s, r) => s + r.byteLength, 0))} nodes, ${mb(bvh.indirect.byteLength)} indirect`);
     expect(bvh.indirect.length).toBe(m.index.length / 3);
+
+    // plane cuts, as the section view and the surface tape measure do them
+    const geometry = new BufferGeometry();
+    geometry.setAttribute('position', new BufferAttribute(m.position, 3));
+    geometry.setIndex(new BufferAttribute(m.index, 1));
+    const meshBvh = MeshBVH.deserialize({ version: 1, roots: bvh.roots, index: null, indirectBuffer: bvh.indirect } as never, geometry, { setIndex: false });
+    const size = [0, 1, 2].map((k) => m.max[k] - m.min[k]);
+    for (const [axis, normal] of [
+      ['X', new Vector3(1, 0, 0)],
+      ['Y', new Vector3(0, 1, 0)],
+      ['Z', new Vector3(0, 0, 1)],
+    ] as const) {
+      const k = axis === 'X' ? 0 : axis === 'Y' ? 1 : 2;
+      // positions are stored relative to m.origin
+      const mid = (m.min[k] + m.max[k]) / 2 - m.origin[k];
+      for (const at of [0.35, 0.5, 0.65]) {
+        const plane = new Plane(normal, -(mid + (at - 0.5) * size[k]));
+        const t = performance.now();
+        const s = slice(meshBvh, m.position, m.index, plane);
+        const cut = performance.now() - t;
+        const r = sliceMetrics(s, plane.normal);
+        console.log(
+          `slice ${axis} @${at}: ${(s.segments.length / 2).toLocaleString()} segments in ${cut.toFixed(0)} ms (+${(performance.now() - t - cut).toFixed(0)} ms metrics); ` +
+            `perimeter ${r.perimeter.toFixed(1)}, area ${r.area.toFixed(0)}, loops ${r.loops}, closed ${r.closed}`,
+        );
+        expect(s.segments.length).toBeGreaterThan(0);
+      }
+    }
   });
 });

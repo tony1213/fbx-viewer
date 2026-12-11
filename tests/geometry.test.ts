@@ -132,6 +132,25 @@ describe('geometry', () => {
     expect([m.uv![w * 2], m.uv![w * 2 + 1]]).toEqual([0, 1]);
   });
 
+  it('records the control point of split vertices (weld) and none when nothing was split', async () => {
+    const quad = { vertices: [0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0], polygons: [[0, 1, 2], [0, 2, 3]] };
+    const split = await one({
+      ...quad,
+      normals: { mapping: 'ByPolygonVertex', reference: 'Direct', data: [0, 0, 1, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0, 0, 1, 0, 0] },
+    });
+    expect(split.weld).not.toBeNull();
+    expect(split.weld!.length).toBe(6);
+    // every vertex sits on its control point
+    for (let v = 0; v < 6; v++) {
+      const c = split.weld![v];
+      for (let k = 0; k < 3; k++) expect(split.position[v * 3 + k] + split.origin[k]).toBeCloseTo(quad.vertices[c * 3 + k], 6);
+    }
+    expect((await one(quad)).weld).toBeNull();
+    // indexed attributes that agree: split path, but no control point has two vertices
+    const shared = await one({ ...quad, uvs: { mapping: 'ByPolygonVertex', reference: 'IndexToDirect', data: [0, 0, 1, 0, 1, 1, 0, 1], index: [0, 1, 2, 0, 2, 3] } });
+    expect(shared.weld).toBeNull();
+  });
+
   it('shares vertices when indexed attributes agree', async () => {
     const m = await one({
       vertices: [0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0],

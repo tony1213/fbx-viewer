@@ -60,6 +60,8 @@ export class Viewer {
   upAxis: UpAxis = '+Y';
   /** called before every rendered frame */
   readonly beforeRender = new Set<() => void>();
+  /** called after every rendered frame (DOM overlays that follow the camera) */
+  readonly afterRender = new Set<() => void>();
   /** called when the user starts dragging / zooming */
   onInteract: () => void = () => {};
   /** Point a rotation drag pressed at (clientX, clientY) turns about: the model surface there; null → the orbit target. */
@@ -123,7 +125,8 @@ export class Viewer {
     return performance.now() < this.movingUntil;
   }
 
-  private markMoving(): void {
+  /** Counts as camera movement: big models draw their light proxy until things rest again (section slider drags). */
+  markMoving(): void {
     this.movingUntil = performance.now() + SETTLE_MS;
     window.clearTimeout(this.settleTimer);
     this.settleTimer = window.setTimeout(() => this.requestRender(), SETTLE_MS + 15);
@@ -138,7 +141,14 @@ export class Viewer {
     this.renderer.render(this.scene, this.camera);
     this.labelRenderer.render(this.scene, this.camera);
     this.gizmo.update(this.camera);
+    for (const f of this.afterRender) f();
   };
+
+  /** Moves the CSS2D labels only, without drawing the scene (cheap: hover markers, dragged landmarks). */
+  renderLabels(): void {
+    this.camera.updateMatrixWorld();
+    this.labelRenderer.render(this.scene, this.camera);
+  }
 
   /** Render immediately (used for screenshots so the drawing buffer is fresh). */
   renderNow(): void {
@@ -451,6 +461,7 @@ export class Viewer {
 
   /** CSS-pixel position of a world point inside the viewport, or null when behind the camera. */
   toScreen(point: THREE.Vector3): { x: number; y: number } | null {
+    this.camera.updateMatrixWorld();
     const v = point.clone().project(this.camera);
     if (v.z < -1 || v.z > 1) return null;
     const el = this.renderer.domElement;

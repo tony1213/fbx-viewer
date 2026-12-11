@@ -205,7 +205,7 @@ export async function importFbx(bytes: Uint8Array<ArrayBuffer>, onProgress?: (p:
 export function transferablesOf(result: ImportResult): ArrayBuffer[] {
   const out = new Set<ArrayBuffer>();
   for (const m of result.meshes) {
-    for (const a of [m.position, m.normal, m.color, m.uv, m.index]) if (a) out.add(a.buffer);
+    for (const a of [m.position, m.normal, m.color, m.uv, m.index, m.weld]) if (a) out.add(a.buffer);
   }
   for (const t of result.textures) if (t.content) out.add(t.content.buffer);
   return [...out];

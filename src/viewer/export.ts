@@ -39,6 +39,22 @@ export async function screenshot(viewer: Viewer, baseName: string): Promise<void
   const scale = src.width / Math.max(1, src.clientWidth);
   const origin = src.getBoundingClientRect();
   const font = getComputedStyle(document.body).fontFamily;
+  // landmark dots
+  for (const el of viewer.labelRenderer.domElement.querySelectorAll<HTMLElement>('.landmark-dot')) {
+    if (!el.isConnected || el.closest<HTMLElement>('.landmark')?.style.display === 'none') continue;
+    const r = el.getBoundingClientRect();
+    if (r.width === 0) continue;
+    const style = getComputedStyle(el);
+    ctx.globalAlpha = Number(getComputedStyle(el.closest('.landmark')!).opacity) || 1;
+    ctx.beginPath();
+    ctx.arc((r.left + r.width / 2 - origin.left) * scale, (r.top + r.height / 2 - origin.top) * scale, (r.width / 2) * scale, 0, Math.PI * 2);
+    ctx.fillStyle = style.backgroundColor;
+    ctx.fill();
+    ctx.lineWidth = 2 * scale;
+    ctx.strokeStyle = '#ffffff';
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+  }
   for (const el of viewer.labelRenderer.domElement.querySelectorAll<HTMLElement>('.measure-label, .landmark-label')) {
     if (el.style.display === 'none' || !el.isConnected) continue;
     const r = el.getBoundingClientRect();

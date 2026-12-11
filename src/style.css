@@ -809,7 +809,7 @@ svg {
 
 .hint-bar {
   position: absolute;
-  top: 10px;
+  bottom: 12px;
   left: 50%;
   transform: translateX(-50%);
   max-width: calc(100% - 24px);
@@ -1007,4 +1007,247 @@ svg {
   margin: 4px 2px;
   border: none;
   border-top: 1px solid var(--border);
+}
+
+/* ---------- tools ---------- */
+
+.btn.small {
+  height: 26px;
+  padding: 0 8px;
+  font-size: 12px;
+}
+
+.btn.danger {
+  color: var(--danger);
+}
+
+.btn.danger.armed {
+  background: var(--danger);
+  border-color: var(--danger);
+  color: #fff;
+}
+
+.card h2 .btn.small {
+  font-weight: 400;
+}
+
+.card .row-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+
+.card .btn-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 10px;
+}
+
+.push-right {
+  margin-left: auto;
+}
+
+.section-panel {
+  width: 320px;
+}
+
+.section-stats {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+.section-stats p {
+  font-size: 12px;
+}
+
+.section-stats p + p,
+.section-stats dl + p {
+  margin-top: 6px;
+}
+
+.measure-list .measure-item.surface {
+  border-left: 3px solid #0091ea;
+}
+
+.measure-list .measure-item {
+  border-left: 3px solid #ff6b00;
+}
+
+.measure-list .sub.warn {
+  color: #a15c00;
+}
+
+.measure-list > .muted {
+  margin-top: 8px;
+  font-size: 12px;
+}
+
+.landmark-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 320px;
+  overflow-y: auto;
+}
+
+.lm-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto auto;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 4px 3px 6px;
+  border-radius: 6px;
+  cursor: default;
+}
+
+.lm-row:hover {
+  background: var(--row-hover);
+}
+
+.lm-row.selected {
+  background: var(--row-selected);
+}
+
+.lm-name {
+  min-width: 0;
+  height: 24px;
+  padding: 0 5px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+}
+
+.lm-name:hover {
+  border-color: var(--border);
+}
+
+.lm-name:focus {
+  border-color: var(--accent);
+  background: var(--panel);
+  outline: none;
+}
+
+.lm-coord {
+  font-size: 11px;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.landmark-list > .muted {
+  font-size: 12px;
+}
+
+/* hover feedback over the canvas (plain DOM: never redraws the model) */
+.screen-overlay {
+  --so-color: #ff6b00;
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  overflow: hidden;
+  z-index: 3;
+}
+
+.screen-overlay > div {
+  position: absolute;
+  left: 0;
+  top: 0;
+}
+
+.so-dot {
+  width: 10px;
+  height: 10px;
+  margin: -5px 0 0 -5px;
+  border-radius: 50%;
+  background: #fff;
+  border: 2px solid var(--so-color);
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.25);
+}
+
+.so-dot.snapped {
+  border-radius: 2px;
+}
+
+.so-dot.so-anchor {
+  background: var(--so-color);
+  border-color: #fff;
+}
+
+.so-band {
+  height: 0;
+  border-top: 2px dashed var(--so-color);
+  transform-origin: 0 0;
+}
+
+.so-label {
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.95);
+  border: 1px solid var(--so-color);
+  color: var(--text);
+  font: 600 12px/1.35 var(--font);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.measure-label.surface {
+  border-color: #0091ea;
+}
+
+.measure-label.box {
+  border-color: #5b6474;
+  font-weight: 500;
+}
+
+/* landmarks: a draggable dot with its name */
+.landmark {
+  position: relative;
+  width: 12px;
+  height: 12px;
+}
+
+.landmark-dot {
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  background: #7c3aed;
+  border: 2px solid #fff;
+  box-shadow: 0 0 0 1px rgba(40, 20, 80, 0.55);
+  pointer-events: auto;
+  cursor: grab;
+}
+
+.landmark-dot:active {
+  cursor: grabbing;
+}
+
+.landmark-label {
+  position: absolute;
+  left: 15px;
+  top: 50%;
+  transform: translateY(-50%);
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.92);
+  border: 1.5px solid #7c3aed;
+  color: #1d2330;
+  font: 600 12px/1.35 var(--font);
+  white-space: nowrap;
+}
+
+.landmark.selected .landmark-dot {
+  background: #f59f00;
+}
+
+.landmark.selected .landmark-label {
+  border-color: #f59f00;
+}
+
+.landmark.occluded {
+  opacity: 0.3;
 }

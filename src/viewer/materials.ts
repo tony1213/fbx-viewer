@@ -15,8 +15,17 @@ export const backface = {
   uBackMix: { value: 0 },
 };
 
-/** back-face tint for the highlight toggle and for the inside walls revealed by a section */
+/** back-face tint for the highlight toggle */
 export const BACK_HIGHLIGHT = 0.78;
+const BACK_RED = 0xd7263d;
+/** a section shows the inside of the material as back faces: painted flat like a cut surface */
+const SECTION_CAP = 0xa7b8d4;
+
+/** off; red back faces (finds flipped normals); or the cut surface look while a section is on */
+export function setBackTint(mode: 'off' | 'highlight' | 'section'): void {
+  backface.uBackColor.value.set(mode === 'section' ? SECTION_CAP : BACK_RED);
+  backface.uBackMix.value = mode === 'section' ? 0.9 : mode === 'highlight' ? BACK_HIGHLIGHT : 0;
+}
 
 function onBeforeCompile(shader: THREE.WebGLProgramParametersWithUniforms): void {
   shader.uniforms.uBackColor = backface.uBackColor;

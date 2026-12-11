@@ -33,6 +33,12 @@ export interface MeshData {
   color: Uint16Array<ArrayBuffer> | null;
   uv: Float32Array<ArrayBuffer> | null;
   index: Uint32Array<ArrayBuffer>;
+  /**
+   * Meshes whose vertices were split (per-corner normals, UV seams): the control point of every vertex. Vertices
+   * with the same control point sit at the same place, so this welds the surface back together for cut lines and
+   * topology. Null when every vertex is its own control point.
+   */
+  weld: Uint32Array<ArrayBuffer> | null;
   groups: MeshGroup[];
   /** bounds in the geometry's own space (after the geometric transform), file units */
   min: [number, number, number];
@@ -650,6 +656,7 @@ export async function convertGeometry(id: string, name: string, geo: FbxNode, op
     color,
     uv,
     index,
+    weld: cpOfVertex && sharesControlPoints(cpOfVertex, cpCount) ? cpOfVertex.slice() : null,
     groups,
     min,
     max,
@@ -659,6 +666,16 @@ export async function convertGeometry(id: string, name: string, geo: FbxNode, op
     stats: { controlPoints: cpCount, vertices: vertexCount, polygons: polygonCount, triangles: triangleCount, degenerate, ngons },
     warnings,
   };
+}
+
+/** Some control point has more than one vertex. */
+function sharesControlPoints(cpOfVertex: Uint32Array, cpCount: number): boolean {
+  const seen = new Uint8Array(cpCount);
+  for (let i = 0; i < cpOfVertex.length; i++) {
+    if (seen[cpOfVertex[i]]) return true;
+    seen[cpOfVertex[i]] = 1;
+  }
+  return false;
 }
 
 /** Surface area and signed volume (against the local origin; meaningful for closed meshes) of a triangle mesh. */

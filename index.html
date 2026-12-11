@@ -68,7 +68,22 @@
         </div>
 
         <div class="tb-group" data-needs-model>
-          <button class="btn" data-action="screenshot" title="把当前视图保存为 PNG 图片">截图</button>
+          <button class="btn toggle" data-action="measure" title="测量两点间的直线或沿表面距离 (M)">
+            <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2.5 13.5 13.5 2.5l4 4-11 11zM5.5 10.5l1.5 1.5M8 8l2 2M10.5 5.5l1.5 1.5" /></svg>
+            测量
+          </button>
+          <button class="btn toggle" data-action="section" title="剖切视图：截面轮廓、周长与截面积 (C)">
+            <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 6.5 10 3l7 3.5v7L10 17l-7-3.5zM3 10h14" /></svg>
+            剖切
+          </button>
+          <button class="btn toggle" data-action="landmarks" title="在表面上标注关键点，可导出坐标 (L)">
+            <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 17.5s5.5-5.2 5.5-9.5a5.5 5.5 0 0 0-11 0c0 4.3 5.5 9.5 5.5 9.5z" /><circle cx="10" cy="8" r="2" /></svg>
+            标注
+          </button>
+        </div>
+
+        <div class="tb-group" data-needs-model>
+          <button class="btn" data-action="screenshot" title="把当前视图保存为 PNG 图片（含测量和标注的文字）">截图</button>
         </div>
 
         <div class="tb-spacer"></div>
@@ -113,6 +128,32 @@
 
         <div id="drop-overlay" class="drop-overlay" hidden><div>松开鼠标即可打开</div></div>
 
+        <div id="tool-hint" class="hint-bar" hidden></div>
+
+        <div id="section-panel" class="float-panel section-panel" hidden>
+          <div class="float-head">剖切<button class="icon-btn" data-action="section" title="关闭剖切 (C)">✕</button></div>
+          <div class="row">
+            <span class="label">方向</span>
+            <div class="seg small" id="section-axis" role="group" aria-label="剖切方向">
+              <button data-axis="x" title="垂直于 X 轴切">X</button>
+              <button data-axis="y" title="垂直于 Y 轴切">Y</button>
+              <button data-axis="z" title="垂直于 Z 轴切">Z</button>
+            </div>
+            <label class="check" title="保留另一侧"><input type="checkbox" id="section-flip" /> 反向</label>
+          </div>
+          <div class="row">
+            <span class="label">位置</span>
+            <input type="range" id="section-range" min="0" max="1000" step="1" value="500" aria-label="剖切位置" />
+          </div>
+          <div class="row">
+            <span class="label"></span>
+            <input type="number" id="section-value" step="0.5" aria-label="剖切位置（毫米）" />
+            <span class="muted">mm</span>
+            <label class="check push-right"><input type="checkbox" id="section-show-plane" checked /> 截面框</label>
+          </div>
+          <div id="section-stats" class="info section-stats"></div>
+        </div>
+
         <form id="url-panel" class="float-panel url-panel" hidden>
           <div class="float-head">打开链接<button type="button" class="icon-btn" data-action="close-url" title="关闭 (Esc)">✕</button></div>
           <div class="row">
@@ -155,6 +196,8 @@
             <tr><td>I</td><td>仅显示选中</td></tr>
             <tr><td>S</td><td>切换着色方式</td></tr>
             <tr><td>W / X / B</td><td>线框 / X 光 / 背面</td></tr>
+            <tr><td>M / C / L</td><td>测量 / 剖切 / 标注</td></tr>
+            <tr><td>Shift + 单击</td><td>测量时吸附到最近的顶点</td></tr>
             <tr><td>P</td><td>透视与正交</td></tr>
             <tr><td>Esc</td><td>取消当前操作 / 清除选择</td></tr>
           </table>
@@ -163,6 +206,29 @@
       </main>
 
       <aside class="panel right" aria-label="属性">
+        <section class="card" id="measure-card" hidden>
+          <h2>测量<button class="btn small" data-action="measure-clear" title="删除全部测量">清除全部</button></h2>
+          <div class="row-wrap">
+            <div class="seg small" id="measure-mode" role="group" aria-label="测量方式">
+              <button data-mode="distance" title="两点间的直线距离">直线</button>
+              <button data-mode="surface" title="贴着表面走的距离，像软尺">沿表面</button>
+            </div>
+            <label class="check" title="标出模型包围盒的长宽高"><input type="checkbox" id="measure-box" /> 包围盒尺寸</label>
+          </div>
+          <div id="measure-list" class="measure-list"></div>
+        </section>
+        <section class="card" id="landmark-card" hidden>
+          <h2>标注点</h2>
+          <div id="landmark-list" class="landmark-list"></div>
+          <div class="btn-row">
+            <button class="btn small" data-action="landmark-mirror" title="按 X = 0 平面镜像出另一侧缺少的点，并吸附到表面">对称补点</button>
+            <button class="btn small" data-action="landmark-import" title="导入之前导出的 JSON">导入</button>
+            <button class="btn small" data-action="landmark-export-json" title="名称、文件坐标、毫米坐标和法线">导出 JSON</button>
+            <button class="btn small" data-action="landmark-export-csv" title="名称和坐标，可用 Excel 打开">导出 CSV</button>
+            <button class="btn small danger" data-action="landmark-clear">清空</button>
+          </div>
+          <input type="file" id="landmark-file" accept=".json,application/json" hidden />
+        </section>
         <section class="card">
           <h2>选中对象</h2>
           <div id="selection-info" class="info"><p class="muted">在模型或场景树中单击选择。</p></div>

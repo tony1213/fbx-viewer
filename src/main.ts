@@ -9,9 +9,10 @@ import { loadSettings, saveSettings, saveUnit, savedUnit } from './settings';
 import { runTask, type TaskHandle } from './tasks';
 import { $, esc, fmtInt, fmtSize, fmtSeconds } from './ui/dom';
 import { InfoPanel, sizeText } from './ui/info-panel';
+import { Tools } from './ui/tools';
 import { SceneTree } from './ui/tree';
 import { screenshot } from './viewer/export';
-import { backface, BACK_HIGHLIGHT, SHADINGS, type Shading } from './viewer/materials';
+import { setBackTint, SHADINGS, type Shading } from './viewer/materials';
 import { Model, type GeometryEntry, type NodeInfo } from './viewer/model';
 import { pick } from './viewer/picking';
 import { Viewer, type UpAxis, type ViewName } from './viewer/viewer';
@@ -64,6 +65,8 @@ class App {
   private readonly loader = new ModelLoader();
   private readonly tree: SceneTree;
   private readonly info: InfoPanel;
+  /** measuring, section and landmarks */
+  readonly tools: Tools;
   model: Model | null = null;
   private baseName = 'model';
   private loadTimer = 0;
@@ -114,7 +117,7 @@ class App {
     this.viewer = new Viewer(this.el.viewport);
     this.viewer.setProjection(this.settings.projection);
     this.viewer.onInteract = () => this.hideContextMenu();
-    this.viewer.pivotAt = (x, y) => (this.model ? (pick(this.viewer, this.model, x, y)?.point ?? null) : null);
+    this.viewer.pivotAt = (x, y) => (this.model ? (pick(this.viewer, this.model, x, y, this.tools.clip)?.point ?? null) : null);
     // big models: draw the proxies while the camera moves, the full meshes once it rests
     this.viewer.beforeRender.add(() => {
       const model = this.model;
@@ -122,7 +125,13 @@ class App {
       model.setLowRes(this.settings.lod && this.viewer.moving);
       model.updateWireOpacity(this.viewer.worldPerPixel(this.viewer.controls.target));
     });
-    backface.uBackMix.value = this.settings.backface ? BACK_HIGHLIGHT : 0;
+    this.tools = new Tools(this.viewer, {
+      toast: (message, kind, timeout) => this.showToast(message, kind, timeout),
+      updateBackTint: () => this.updateBackTint(),
+      lookAt: (point) => this.viewer.setOrbitCenter(point),
+      syncToolbar: () => this.syncToolbar(),
+    });
+    this.updateBackTint();
 
     this.tree = new SceneTree($('#tree'), {
       select: (n) => this.select(n, 'tree'),
@@ -272,6 +281,7 @@ class App {
     this.viewer.fit(box, this.startDirection(), false);
 
     this.tree.setModel(model);
+    this.tools.setModel(model);
     this.el.search.value = '';
     this.info.showSelection(model, null);
     this.bg = { proxy: '', bvh: '', edges: '' };
@@ -305,6 +315,7 @@ class App {
   private disposeModel(): void {
     for (const t of this.tasks) t.cancel();
     this.tasks.clear();
+    this.tools.setModel(null);
     this.model?.dispose();
     this.model = null;
     this.tree.setModel(null);
@@ -432,6 +443,7 @@ class App {
       doneTris += tris;
     }
     this.setBg('bvh', `拾取加速：已就绪（${fmtSeconds(performance.now() - start)}）`);
+    this.tools.onBvhReady();
   }
 
   /** Full-resolution wireframe edges, computed the first time the wireframe is shown. */
@@ -512,6 +524,8 @@ class App {
         return this.abortLoad();
       case 'close-toast':
         return this.hideToast();
+      default:
+        this.tools.runAction(action);
     }
   }
 
@@ -521,6 +535,9 @@ class App {
     set('wireframe', !!this.model?.wireframe);
     set('xray', !!this.model?.xray);
     set('backface', this.settings.backface);
+    set('measure', this.tools.active === 'measure');
+    set('landmarks', this.tools.active === 'landmarks');
+    set('section', !!this.tools.section?.enabled);
     this.el.upAxis.value = this.viewer.upAxis;
     this.el.shading.value = this.settings.shading;
     this.el.lodToggle.checked = this.settings.lod;
@@ -557,8 +574,13 @@ class App {
   private toggleBackface(): void {
     this.settings.backface = !this.settings.backface;
     saveSettings(this.settings);
-    backface.uBackMix.value = this.settings.backface ? BACK_HIGHLIGHT : 0;
+    this.updateBackTint();
     this.syncToolbar();
+  }
+
+  /** While a section is on, back faces are the cut surface; otherwise red when the highlight is on. */
+  private updateBackTint(): void {
+    setBackTint(this.tools.section?.enabled ? 'section' : this.settings.backface ? 'highlight' : 'off');
     this.viewer.requestRender();
   }
 
@@ -570,6 +592,7 @@ class App {
     this.info.showModel(model);
     this.info.refreshSelection();
     this.updateStatus();
+    this.tools.refresh();
   }
 
   // ---------------------------------------------------------------------------
@@ -647,6 +670,7 @@ class App {
   private afterVisibilityChange(): void {
     this.tree.refresh();
     this.info.refreshSelection();
+    this.tools.refresh();
     this.viewer.requestRender();
   }
 
@@ -667,9 +691,11 @@ class App {
       if (!d || d.button !== 0 || Math.hypot(e.clientX - d.x, e.clientY - d.y) > 4) return;
       this.onCanvasClick(e);
     });
+    canvas.addEventListener('pointermove', (e) => this.tools.handleMove(e));
+    canvas.addEventListener('pointerleave', () => this.tools.handleLeave());
     canvas.addEventListener('dblclick', (e) => {
       if (!this.model) return;
-      const hit = pick(this.viewer, this.model, e.clientX, e.clientY);
+      const hit = pick(this.viewer, this.model, e.clientX, e.clientY, this.tools.clip);
       if (hit) this.viewer.setOrbitCenter(hit.point);
     });
   }
@@ -677,7 +703,8 @@ class App {
   private onCanvasClick(e: PointerEvent): void {
     const model = this.model;
     if (!model) return;
-    const hit = pick(this.viewer, model, e.clientX, e.clientY);
+    if (this.tools.handleClick(e)) return;
+    const hit = pick(this.viewer, model, e.clientX, e.clientY, this.tools.clip);
     if (!hit && !model.bvhReady) return; // picking not ready yet: keep the selection
     this.select(hit ? hit.rec.node : null, 'view');
   }
@@ -697,6 +724,10 @@ class App {
       const model = this.model;
       if (!model) return;
       const sel = model.selected;
+      if (this.tools.handleKey(e)) {
+        e.preventDefault();
+        return;
+      }
       if (VIEW_KEYS[e.key]) {
         this.setView(VIEW_KEYS[e.key]);
         e.preventDefault();
@@ -750,6 +781,7 @@ class App {
       this.el.helpPanel.hidden = true;
       return;
     }
+    if (this.tools.handleEscape()) return;
     if (this.model?.selected) this.select(null, 'view');
   }
 
@@ -897,5 +929,5 @@ class App {
 const app = new App();
 // ?debug exposes internals for automated UI tests
 if (new URLSearchParams(location.search).has('debug')) {
-  Object.assign(window, { fbxViewer: app, fbxViewerPick: (x: number, y: number) => pick(app.viewer, app.model!, x, y) });
+  Object.assign(window, { fbxViewer: app, fbxViewerPick: (x: number, y: number) => pick(app.viewer, app.model!, x, y, app.tools.clip) });
 }
