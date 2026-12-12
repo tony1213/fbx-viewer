@@ -121,10 +121,12 @@ svg {
   gap: 10px;
 }
 
+/* three columns: hints, the copyright notice centred under the viewport, stats. The stats column never gets narrower
+   than its text: in a window too narrow for both sides, the notice moves left and the hints are cut short. */
 .statusbar {
   grid-column: 1 / -1;
-  display: flex;
-  justify-content: space-between;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(max-content, 1fr);
   gap: 16px;
   padding: 4px 12px;
   font-size: 12px;
@@ -135,7 +137,13 @@ svg {
   overflow: hidden;
 }
 
+#status-hint {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 #status-stats {
+  text-align: right;
   font-variant-numeric: tabular-nums;
 }
 
