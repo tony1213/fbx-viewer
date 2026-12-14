@@ -1,3 +1,4 @@
+import type { DraftOptions } from '../core/analysis/draft';
 import type { TopologyReport } from '../core/analysis/topology';
 import type { SerializedBvh } from '../core/bvh';
 import type { RepairOptions, RepairPlan } from '../core/edit/repair';
@@ -74,6 +75,32 @@ export interface DeviationTask {
   far: number;
 }
 
+/** Principal curvatures at vertices `vertices[from..to)` (or from..to when null), see core/analysis/curvature. */
+export interface CurvatureTask {
+  kind: 'curvature';
+  position: Float32Array;
+  normal: Float32Array;
+  vertices: Uint32Array | null;
+  from: number;
+  to: number;
+  /** neighbourhood radius and the mesh's mean edge length (geometry units) */
+  radius: number;
+  edge: number;
+}
+
+/** Draft angles at vertices `vertices[from..to)` (or from..to when null), see core/analysis/draft. */
+export interface DraftTask {
+  kind: 'draft';
+  position: Float32Array;
+  normal: Float32Array;
+  index: Uint32Array;
+  bvh: SerializedBvh;
+  vertices: Uint32Array | null;
+  from: number;
+  to: number;
+  options: DraftOptions;
+}
+
 /** Isolated spikes taken out of per-vertex values (core/analysis/heat despeckle). */
 export interface DespeckleTask {
   kind: 'despeckle';
@@ -82,7 +109,7 @@ export interface DespeckleTask {
   index: Uint32Array;
 }
 
-export type Task = BvhTask | ProxyTask | EdgesTask | SimplifyTask | TopologyTask | RepairTask | ThicknessTask | DeviationTask | DespeckleTask;
+export type Task = BvhTask | ProxyTask | EdgesTask | SimplifyTask | TopologyTask | RepairTask | ThicknessTask | DeviationTask | CurvatureTask | DraftTask | DespeckleTask;
 
 export interface TaskResults {
   bvh: SerializedBvh;
@@ -94,6 +121,9 @@ export interface TaskResults {
   repair: RepairPlan | null;
   thickness: { values: Float32Array<ArrayBuffer> };
   deviation: { values: Float32Array<ArrayBuffer> };
+  /** k1, k2 per vertex, interleaved; vertices fitted at a larger radius (a coarse part of the mesh), the largest one */
+  curvature: { values: Float32Array<ArrayBuffer>; wider: number; widest: number };
+  draft: { values: Float32Array<ArrayBuffer> };
   despeckle: { values: Float32Array<ArrayBuffer>; changed: number };
 }
 

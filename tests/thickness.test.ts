@@ -1,7 +1,8 @@
 import { Vector3 } from 'three';
 import { describe, expect, it } from 'vitest';
 import { deviation, signedDistance } from '../src/core/analysis/deviation';
-import { despeckle, hasValue, heatStats, histogram, NO_VALUE } from '../src/core/analysis/heat';
+import { despeckle, hasValue, heatStats, histogram, NO_VALUE, weightedQuantiles } from '../src/core/analysis/heat';
+import { vertexAreas } from '../src/core/fbx/geometry';
 import { thickness, thicknessAt } from '../src/core/analysis/thickness';
 import { vertexNormals } from '../src/core/fbx/geometry';
 import { bvhOf, merge, sphere } from './helpers/meshes';
@@ -147,5 +148,23 @@ describe('heat values', () => {
     expect(s.rms).toBeCloseTo(Math.sqrt(14 / 3), 6);
     expect(hasValue(NO_VALUE)).toBe(false);
     expect(Array.from(histogram(v, -4, 4, 4))).toEqual([1, 0, 1, 1]);
+  });
+});
+
+describe('weights by area', () => {
+  it('splits each triangle\'s area over its corners', () => {
+    // a unit square in two triangles: area 1, the corners on the diagonal get both halves' thirds
+    const a = vertexAreas(new Float32Array([0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0]), new Uint32Array([0, 1, 2, 0, 2, 3]));
+    expect(Array.from(a).map((x) => +x.toFixed(4))).toEqual([0.3333, 0.1667, 0.3333, 0.1667]);
+  });
+
+  it('weighted quantiles follow the weight, not the count', () => {
+    // nine light values at 1 and one heavy value at 10 (as heavy as the rest together)
+    const values = new Float32Array([1, 1, 1, 1, 1, 1, 1, 1, 1, 10, NO_VALUE]);
+    const weights = new Float32Array([1, 1, 1, 1, 1, 1, 1, 1, 1, 9, 100]);
+    const [p25, p75] = weightedQuantiles(values, weights, [0.25, 0.75]);
+    expect(p25).toBe(1);
+    expect(p75).toBe(10);
+    expect(weightedQuantiles(new Float32Array([-3, 2]), new Float32Array([1, 1]), [0.9], true)).toEqual([3]);
   });
 });

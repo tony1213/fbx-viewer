@@ -147,7 +147,7 @@ function writeHeat(g: THREE.BufferGeometry, values: Float32Array | null): void {
 }
 
 /** what a heat map measures */
-export type HeatKind = 'thickness' | 'deviation';
+export type HeatKind = 'thickness' | 'deviation' | 'curvature' | 'draft';
 
 /** Heat values for the vertices of a meshes' interaction proxy. */
 export interface HeatValues {
@@ -192,7 +192,7 @@ export class Model {
   wireframe = false;
   /** edits that can be undone, oldest first */
   readonly history: EditStep[] = [];
-  /** a heat map is shown (thickness, deviation) */
+  /** a heat map is shown (thickness, deviation, curvature, draft angle) */
   heatOn = false;
   /** the heat map has values on the proxies only (a quick result): they are drawn at rest too */
   heatProxyOnly = false;

@@ -1,19 +1,22 @@
 import * as THREE from 'three';
 import { MeshBVH } from 'three-mesh-bvh';
+import { curvatureAt, curvatureValue, FINEST, sampleSpacing } from '../core/analysis/curvature';
 import { signedDistance, type Reference } from '../core/analysis/deviation';
-import { despeckle, hasValue, heatStats, histogram, NO_VALUE, type HeatStats } from '../core/analysis/heat';
+import { draftAngle, draftAt, isUndercut, type DraftOptions } from '../core/analysis/draft';
+import { despeckle, hasValue, heatStats, histogram, NO_VALUE, weightedQuantiles, type HeatStats } from '../core/analysis/heat';
+import { meanEdge } from '../core/analysis/neighbors';
 import { thicknessAt } from '../core/analysis/thickness';
 import type { Hole, Piece, TopologyReport } from '../core/analysis/topology';
 import { serializeBvh, type SerializedBvh } from '../core/bvh';
 import { applyRepair, type RepairOptions } from '../core/edit/repair';
-import { vertexNormals, type MeshData } from '../core/fbx/geometry';
+import { vertexAreas, vertexNormals, type MeshData } from '../core/fbx/geometry';
 import { formatArea, formatLength, formatVolume, MM_PER, UNIT_NAMES, type NamedUnit } from '../core/units';
 import { CancelledError, ModelLoader } from '../loader';
 import { runTask, type TaskHandle } from '../tasks';
 import { CheckMarks, MARK_COLORS, type MarkKind } from '../viewer/check-marks';
 import { COMPARE_ACCEPT, readCompareFile, type CompareSource } from '../viewer/compare';
-import { DIVERGING, legendGradient, NO_VALUE_COLOR, SEQUENTIAL, setHeatScale, type HeatScale } from '../viewer/heatmap';
-import type { GeometryEntry, HeatValues, MeshRecord, Model } from '../viewer/model';
+import { DIVERGING, DRAFT, legendGradient, NO_VALUE_COLOR, SEQUENTIAL, setHeatScale, type HeatScale } from '../viewer/heatmap';
+import type { GeometryEntry, HeatKind, HeatValues, MeshRecord, Model } from '../viewer/model';
 import { pick, type PickHit } from '../viewer/picking';
 import type { Viewer } from '../viewer/viewer';
 import { $, esc, fmtInt, fmtSeconds } from './dom';
@@ -31,13 +34,24 @@ export interface AnalysisHost {
   heatChanged(): void;
 }
 
-type Tab = 'check' | 'thickness' | 'compare';
+type Tab = 'check' | 'thickness' | 'compare' | 'draft' | 'curvature';
 type Mode = 'quick' | 'full';
-type Job = 'check' | 'repair' | 'thickness' | 'compare';
+type Job = 'check' | 'repair' | 'thickness' | 'compare' | 'draft' | 'curvature';
+/** the curvature shown: the mean of the two principal ones, or the one bent most */
+type CurvatureShow = 'mean' | 'max';
 
-/** measured on the sample (laptop CPU): µs per vertex for a thickness ray and for a closest-point search */
+/**
+ * measured on the sample (laptop CPU): µs per vertex for a thickness ray, a closest-point search, a curvature fit
+ * (3 mm, the default there; 1 mm takes half as long again) and a draft angle (1 mm: fit and undercut ray)
+ */
 const US_PER_RAY = 10;
 const US_PER_POINT = 4.5;
+const US_PER_FIT = 5;
+const US_PER_DRAFT = 10;
+
+const AXES: Record<string, [number, number, number]> = { '+X': [1, 0, 0], '-X': [-1, 0, 0], '+Y': [0, 1, 0], '-Y': [0, -1, 0], '+Z': [0, 0, 1], '-Z': [0, 0, -1] };
+/** a direction's name as shown: axes with a real minus sign */
+const dirName = (name: string) => name.replace('-', '−');
 /** above this many vertices the work is split over two workers (each holds a copy of the mesh and its BVH) */
 const SPLIT_ABOVE = 400_000;
 
@@ -65,16 +79,48 @@ interface Found<T> {
 }
 
 interface HeatResult {
-  kind: 'thickness' | 'deviation';
+  kind: HeatKind;
   mode: Mode;
   /** the values are on the interaction proxies only (quick mode, and a mesh big enough to have one) */
   proxy: boolean;
   stats: HeatStats;
-  /** every value (root-frame units), for the histogram */
+  /** every value (root-frame units; curvature per root-frame unit, draft angles in degrees), for the histogram */
   values: Float32Array;
   /** isolated spikes replaced by their neighbours' median (thickness) */
   despeckled: number;
   ms: number;
+  /** the vertex normals the values were computed from (draft, curvature: for the hover read-out) */
+  normals?: Map<GeometryEntry, Float32Array>;
+  /**
+   * each value's share of the surface (root-frame units², in the order of `values`): draft and curvature report
+   * shares of the surface, which the vertex counts are not where the mesh is denser in some parts than others
+   */
+  weights?: Float32Array;
+  draft?: DraftSetup;
+  curvature?: CurvatureSetup;
+}
+
+interface DraftSetup {
+  /** the pull direction (world, unit) and its name (an axis, or 视角) */
+  pull: THREE.Vector3;
+  name: string;
+  /** normals averaged over this radius (root-frame units; 0: as they are) */
+  detail: number;
+  /** the placement's turn it holds for (a turned or mirrored model needs it computed again) */
+  turn: THREE.Matrix3;
+}
+
+interface CurvatureSetup {
+  /** k1, k2 per vertex (per root-frame unit), interleaved: the shown values derive from them */
+  principal: Map<GeometryEntry, HeatValues>;
+  /** the neighbourhood radius asked for and the one used (root-frame units); `finest`: some mesh needed more */
+  wanted: number;
+  radius: number;
+  finest: boolean;
+  /** vertices in coarse parts of the mesh, fitted at a larger radius, and the largest (root-frame units) */
+  wider: number;
+  widest: number;
+  show: CurvatureShow;
 }
 
 interface Comparison {
@@ -111,6 +157,15 @@ export class AnalysisPanel {
   private pendingPlace = false;
   private thicknessMode: Mode = 'quick';
   private compareMode: Mode = 'quick';
+  private draftMode: Mode = 'quick';
+  private curvatureMode: Mode = 'quick';
+  private curvatureShow: CurvatureShow = 'mean';
+  /** the pull direction for the next draft analysis (world, unit) */
+  private pull = { name: '+Z', dir: new THREE.Vector3(0, 0, 1) };
+  /** shows the pull direction of a draft result */
+  private arrow: THREE.ArrowHelper | null = null;
+  /** mean edge length per mesh (neighbourhood sizes) */
+  private readonly edges = new WeakMap<MeshData, number>();
   private readonly marks = new CheckMarks();
   private readonly compareLoader = new ModelLoader();
   private tipFrame = 0;
@@ -153,6 +208,27 @@ export class AnalysisPanel {
     compareScale: $('#compare-scale'),
     compareTol: $<HTMLInputElement>('#compare-tol'),
     compareRange: $<HTMLInputElement>('#compare-range'),
+    draftDir: $('#draft-dir'),
+    draftDirNote: $('#draft-dir-note'),
+    draftDetail: $<HTMLInputElement>('#draft-detail'),
+    draftMode: $('#draft-mode'),
+    draftNote: $('#draft-note'),
+    draftRun: $<HTMLButtonElement>('#draft-run'),
+    draftStatus: $('#draft-status'),
+    draftResult: $('#draft-result'),
+    draftScale: $('#draft-scale'),
+    draftMin: $<HTMLInputElement>('#draft-min'),
+    draftRange: $<HTMLInputElement>('#draft-range'),
+    curvatureRadius: $<HTMLInputElement>('#curvature-radius'),
+    curvatureShow: $('#curvature-show'),
+    curvatureMode: $('#curvature-mode'),
+    curvatureNote: $('#curvature-note'),
+    curvatureRun: $<HTMLButtonElement>('#curvature-run'),
+    curvatureStatus: $('#curvature-status'),
+    curvatureResult: $('#curvature-result'),
+    curvatureScale: $('#curvature-scale'),
+    curvatureTol: $<HTMLInputElement>('#curvature-tol'),
+    curvatureRange: $<HTMLInputElement>('#curvature-range'),
     heatClear: $('#heat-clear-row'),
     legend: $('#heat-legend'),
     tip: $('#heat-tip'),
@@ -167,20 +243,18 @@ export class AnalysisPanel {
       const b = (e.target as Element).closest<HTMLElement>('[data-tab]');
       if (b) this.setTab(b.dataset.tab as Tab);
     });
-    el.thicknessMode.addEventListener('click', (e) => {
-      const b = (e.target as Element).closest<HTMLElement>('[data-mode]');
-      if (b) {
-        this.thicknessMode = b.dataset.mode as Mode;
-        this.render();
-      }
-    });
-    el.compareMode.addEventListener('click', (e) => {
-      const b = (e.target as Element).closest<HTMLElement>('[data-mode]');
-      if (b) {
-        this.compareMode = b.dataset.mode as Mode;
-        this.render();
-      }
-    });
+    /** clicks on a segmented control's buttons, by the value of their data attribute */
+    const segment = (group: HTMLElement, key: string, set: (value: string) => void) =>
+      group.addEventListener('click', (e) => {
+        const b = (e.target as Element).closest<HTMLElement>(`[data-${key}]`);
+        if (b) set(b.dataset[key]!);
+      });
+    segment(el.thicknessMode, 'mode', (v) => ((this.thicknessMode = v as Mode), this.render()));
+    segment(el.compareMode, 'mode', (v) => ((this.compareMode = v as Mode), this.render()));
+    segment(el.draftMode, 'mode', (v) => ((this.draftMode = v as Mode), this.render()));
+    segment(el.curvatureMode, 'mode', (v) => ((this.curvatureMode = v as Mode), this.render()));
+    segment(el.draftDir, 'dir', (v) => this.setPull(v, new THREE.Vector3(...AXES[v])));
+    segment(el.curvatureShow, 'show', (v) => this.setCurvatureShow(v as CurvatureShow));
     el.compareUnit.innerHTML = (Object.keys(MM_PER) as NamedUnit[]).map((u) => `<option value="${u}">${UNIT_NAMES[u]}（${u}）</option>`).join('');
     el.compareUnit.addEventListener('change', () => void this.setCompareUnit(el.compareUnit.value as NamedUnit));
     el.compareFile.accept = COMPARE_ACCEPT;
@@ -193,7 +267,8 @@ export class AnalysisPanel {
       if (this.comparison) this.comparison.mesh.visible = el.compareShow.checked;
       this.viewer.requestRender();
     });
-    for (const input of [el.thicknessLo, el.thicknessHi, el.compareTol, el.compareRange]) input.addEventListener('input', () => this.readScale());
+    for (const input of [el.thicknessLo, el.thicknessHi, el.compareTol, el.compareRange, el.draftMin, el.draftRange, el.curvatureTol, el.curvatureRange])
+      input.addEventListener('input', () => this.readScale());
     el.checkResult.addEventListener('click', (e) => {
       const b = (e.target as Element).closest<HTMLElement>('[data-focus]');
       if (b) this.focusFound(b.dataset.focus!);
@@ -218,8 +293,22 @@ export class AnalysisPanel {
     this.dropResults();
     this.removeComparison();
     this.model = model;
-    for (const s of [this.el.checkStatus, this.el.repairStatus, this.el.thicknessStatus, this.el.compareStatus]) s.innerHTML = '';
+    for (const s of this.statusLines()) s.innerHTML = '';
+    this.el.repairStatus.innerHTML = '';
+    if (model) {
+      // detail averaged away, in round mm: for draft angles pores and fine wrinkles, about 0.3% of the model's size
+      // (1 mm on a head); for curvature anything finer than its forms, about 1% (3 mm)
+      const size = this.rootBox(model).getSize(new THREE.Vector3()).length() * this.k;
+      const round = (v: number) => String(Number(v.toPrecision(1)));
+      this.el.draftDetail.value = round(size * 0.003);
+      this.el.curvatureRadius.value = round(size * 0.01);
+    }
     this.render();
+  }
+
+  private statusLines(): HTMLElement[] {
+    const el = this.el;
+    return [el.checkStatus, el.thicknessStatus, el.compareStatus, el.draftStatus, el.curvatureStatus];
   }
 
   toggle(): void {
@@ -253,6 +342,18 @@ export class AnalysisPanel {
       case 'compare-run':
         void this.runCompare();
         return true;
+      case 'draft-run':
+        void this.runDraft();
+        return true;
+      case 'draft-view': {
+        // toward the viewer: what faces you comes off the mould half that moves your way
+        const dir = this.viewer.camera.getWorldDirection(new THREE.Vector3()).negate();
+        this.setPull('视角', dir);
+        return true;
+      }
+      case 'curvature-run':
+        void this.runCurvature();
+        return true;
       case 'analysis-cancel':
         this.cancel();
         return true;
@@ -273,7 +374,7 @@ export class AnalysisPanel {
     this.cancel();
     this.epoch++;
     this.dropResults();
-    for (const s of [this.el.checkStatus, this.el.thicknessStatus, this.el.compareStatus]) s.innerHTML = '';
+    for (const s of this.statusLines()) s.innerHTML = '';
     this.render();
   }
 
@@ -287,12 +388,29 @@ export class AnalysisPanel {
         this.cancel();
       } else void this.setCompareUnit(c.unit);
     }
+    this.writeScaleInputs();
     this.render();
   }
 
-  /** The placement changed (scale, mirror): numbers are shown for the placed model. */
+  /**
+   * The placement changed (move, turn, mirror, scale): numbers are shown for the placed model. Draft angles hold for
+   * one way the model faces: once it is turned or mirrored they are dropped.
+   */
   placementChanged(): void {
+    const d = this.heat?.draft;
+    if (d && !sameTurn(d.turn, this.turnOf())) {
+      this.clearHeat();
+      this.el.draftStatus.innerHTML = '<span class="warn">模型转动或镜像过，拔模角要重新计算。</span>';
+    }
+    this.placeArrow();
+    this.writeScaleInputs();
     this.render();
+  }
+
+  /** The turn (and mirror) of the placement, without its scale. */
+  private turnOf(): THREE.Matrix3 {
+    const m = this.model?.root.matrix ?? new THREE.Matrix4();
+    return new THREE.Matrix3().setFromMatrix4(m).multiplyScalar(1 / scaleOf(m));
   }
 
   private dropResults(): void {
@@ -304,6 +422,7 @@ export class AnalysisPanel {
   private clearHeat(): void {
     this.heat = null;
     this.scale = null;
+    this.placeArrow();
     this.model?.clearHeat();
     this.host.heatChanged();
     this.hideTip();
@@ -331,12 +450,24 @@ export class AnalysisPanel {
     el.compareOpen.disabled = !idle;
     el.compareUnit.disabled = !idle;
     el.compareRun.disabled = !idle || !this.comparison?.ref;
-    el.thicknessMode.querySelectorAll<HTMLElement>('[data-mode]').forEach((b) => b.classList.toggle('active', b.dataset.mode === this.thicknessMode));
-    el.compareMode.querySelectorAll<HTMLElement>('[data-mode]').forEach((b) => b.classList.toggle('active', b.dataset.mode === this.compareMode));
+    el.draftRun.disabled = !idle || !model.bvhReady;
+    el.curvatureRun.disabled = !idle;
+    const mark = (group: HTMLElement, key: string, value: string) => group.querySelectorAll<HTMLElement>(`[data-${key}]`).forEach((b) => b.classList.toggle('active', b.dataset[key] === value));
+    mark(el.thicknessMode, 'mode', this.thicknessMode);
+    mark(el.compareMode, 'mode', this.compareMode);
+    mark(el.draftMode, 'mode', this.draftMode);
+    mark(el.curvatureMode, 'mode', this.curvatureMode);
+    mark(el.draftDir, 'dir', this.pull.name);
+    mark(el.curvatureShow, 'show', this.curvatureShow);
+    const d = this.pull.dir;
+    el.draftDirNote.textContent = AXES[this.pull.name] ? '' : `(${[d.x, d.y, d.z].map((v) => v.toFixed(2)).join(', ')})`;
     el.heatClear.hidden = !this.heat;
     if (model) {
-      el.thicknessNote.textContent = this.modeNote(model, this.thicknessMode, US_PER_RAY) + (model.bvhReady ? '' : '（拾取加速建好后才能计算）');
+      const waitBvh = model.bvhReady ? '' : '（拾取加速建好后才能计算）';
+      el.thicknessNote.textContent = this.modeNote(model, this.thicknessMode, US_PER_RAY) + waitBvh;
       el.compareNote.textContent = this.modeNote(model, this.compareMode, US_PER_POINT);
+      el.draftNote.textContent = this.modeNote(model, this.draftMode, US_PER_DRAFT) + waitBvh;
+      el.curvatureNote.textContent = this.modeNote(model, this.curvatureMode, US_PER_FIT);
     }
     this.renderCheck();
     this.renderHeat();
@@ -360,7 +491,8 @@ export class AnalysisPanel {
   // ---------------------------------------------------------------------------
 
   private statusOf(job: Job): HTMLElement {
-    return job === 'check' ? this.el.checkStatus : job === 'repair' ? this.el.repairStatus : job === 'thickness' ? this.el.thicknessStatus : this.el.compareStatus;
+    const el = this.el;
+    return { check: el.checkStatus, repair: el.repairStatus, thickness: el.thicknessStatus, compare: el.compareStatus, draft: el.draftStatus, curvature: el.curvatureStatus }[job];
   }
 
   private begin(job: Job): void {
@@ -441,14 +573,20 @@ export class AnalysisPanel {
   }
 
   /**
-   * Splits `count` items over one or two workers (two from SPLIT_ABOVE on) and joins their values.
-   * `report` gets the overall fraction done.
+   * Splits `count` items over one or two workers (two from SPLIT_ABOVE on) and joins their values (`stride` per
+   * item). `report` gets the overall fraction done.
    */
-  private async lanes(count: number, make: (from: number, to: number, onProgress: (p: number) => void) => TaskHandle<{ values: Float32Array }>, report: (p: number) => void): Promise<Float32Array> {
+  private async lanes<R extends { values: Float32Array }>(
+    count: number,
+    make: (from: number, to: number, onProgress: (p: number) => void) => TaskHandle<R>,
+    report: (p: number) => void,
+    stride = 1,
+    each?: (r: R) => void,
+  ): Promise<Float32Array> {
     const n = count > SPLIT_ABOVE && (navigator.hardwareConcurrency ?? 4) >= 4 ? 2 : 1;
     const parts = Array.from({ length: n }, (_, i) => [Math.floor((count * i) / n), Math.floor((count * (i + 1)) / n)]);
     const done = new Array<number>(n).fill(0);
-    const out = new Float32Array(count);
+    const out = new Float32Array(count * stride);
     try {
       await Promise.all(
         parts.map(async ([from, to], i) => {
@@ -458,7 +596,8 @@ export class AnalysisPanel {
               report(done.reduce((s, x) => s + x, 0) / Math.max(1, count));
             }),
           );
-          out.set(r.values, from);
+          out.set(r.values, from * stride);
+          each?.(r);
         }),
       );
     } catch (e) {
@@ -737,6 +876,7 @@ export class AnalysisPanel {
       this.writeScaleInputs();
       setHeatScale(this.scale);
       model.setHeat(values, this.heat.proxy, 'thickness');
+      this.placeArrow();
       this.host.heatChanged();
       this.el.thicknessStatus.innerHTML = '';
       this.viewer.requestRender();
@@ -751,6 +891,267 @@ export class AnalysisPanel {
   private rayLimits(data: MeshData): { near: number; far: number } {
     const diag = Math.hypot(data.max[0] - data.min[0], data.max[1] - data.min[1], data.max[2] - data.min[2]);
     return { near: diag * 2e-5, far: diag * 0.5 };
+  }
+
+  /** Each value's share of the surface (root-frame units²): per full-mesh vertex, or per proxy vertex for a quick result. */
+  private areasOf(entry: GeometryEntry, quick: boolean): Float32Array {
+    const g = quick && entry.proxy ? entry.proxy : null;
+    const a = g
+      ? vertexAreas(g.getAttribute('position').array as ArrayLike<number>, g.getIndex()!.array as ArrayLike<number>)
+      : vertexAreas(entry.data.position, entry.data.index);
+    const s2 = this.nodeScale(this.shownRecord(entry)) ** 2;
+    if (Math.abs(s2 - 1) > 1e-9) for (let i = 0; i < a.length; i++) a[i] *= s2;
+    return a;
+  }
+
+  /** Mean edge length of a mesh (geometry units). */
+  private edgeOf(data: MeshData): number {
+    let e = this.edges.get(data);
+    if (e === undefined) {
+      e = meanEdge(data.position, data.index);
+      this.edges.set(data, e);
+    }
+    return e;
+  }
+
+  // ---------------------------------------------------------------------------
+  // draft angle
+  // ---------------------------------------------------------------------------
+
+  private setPull(name: string, dir: THREE.Vector3): void {
+    if (!(dir.lengthSq() > 0)) return;
+    this.pull = { name, dir: dir.clone().normalize() };
+    const d = this.heat?.draft;
+    if (d && !(name === d.name && this.pull.dir.distanceTo(d.pull) < 1e-6)) {
+      this.el.draftStatus.innerHTML = `<span class="muted">方向改成了 ${esc(dirName(name))}，点「计算拔模角」更新结果。</span>`;
+    } else if (d) this.el.draftStatus.innerHTML = '';
+    this.render();
+  }
+
+  /** Draft analysis settings for one mesh (`pull`: world, unit; `detail`: root-frame units). */
+  private draftOptions(rec: MeshRecord, pull: THREE.Vector3, detail: number): DraftOptions {
+    this.model!.root.updateMatrixWorld(true);
+    const m = rec.mesh.matrixWorld;
+    const data = rec.entry.data;
+    const edge = this.edgeOf(data);
+    const radius = detail > 0 ? Math.max(detail / this.nodeScale(rec), edge * FINEST) : 0;
+    const local = pull.clone().applyMatrix3(new THREE.Matrix3().setFromMatrix4(m).invert()).normalize();
+    const { near, far } = this.rayLimits(data);
+    return {
+      pull: [pull.x, pull.y, pull.z],
+      normalMatrix: [...new THREE.Matrix3().getNormalMatrix(m).elements],
+      ray: [local.x, local.y, local.z],
+      radius,
+      spacing: radius > 0 ? sampleSpacing(radius, edge) : 0,
+      // a quarter of the detail ignored: pores and creases that shallow can't block an undercut ray
+      lift: radius > 0 ? radius / 4 : near,
+      far: far * 2,
+    };
+  }
+
+  private async runDraft(): Promise<void> {
+    const model = this.model;
+    if (!model || this.busy || this.host.otherBusy()) return;
+    if (!model.bvhReady) {
+      this.host.toast('拾取加速还在建立，稍后再试', 'info', 2500);
+      return;
+    }
+    const entries = this.shownEntries(model);
+    if (!entries.length) return;
+    const mode = this.draftMode;
+    const pull = this.pull.dir.clone();
+    const name = this.pull.name;
+    const detail = Math.max(0, Number(this.el.draftDetail.value) || 0) / this.k;
+    this.begin('draft');
+    const epoch = this.epoch;
+    const start = performance.now();
+    let p = 0;
+    this.follow('draft', '正在计算拔模角…', () => p);
+    try {
+      const values = new Map<GeometryEntry, HeatValues>();
+      const normals = new Map<GeometryEntry, Float32Array>();
+      const all: Float32Array[] = [];
+      const areas: Float32Array[] = [];
+      const counts = entries.map((e) => (mode === 'quick' && e.proxyVertices ? e.proxyVertices.length : e.data.position.length / 3));
+      const total = counts.reduce((s, n) => s + n, 0) || 1;
+      let before = 0;
+      for (const [i, entry] of entries.entries()) {
+        const { data, geometry } = entry;
+        const quick = mode === 'quick' && !!entry.proxyVertices;
+        const vertices = quick ? entry.proxyVertices : null;
+        const normal = data.normal ?? vertexNormals(data.position, data.index);
+        normals.set(entry, normal);
+        areas.push(this.areasOf(entry, quick));
+        const bvh = serializeBvh(geometry.boundsTree as MeshBVH);
+        const options = this.draftOptions(this.shownRecord(entry), pull, detail);
+        const count = counts[i];
+        const out = await this.lanes(
+          count,
+          (from, to, onProgress) => runTask({ kind: 'draft', position: data.position, normal, index: data.index, bvh, vertices, from, to, options }, { onProgress }),
+          (f) => (p = (before + f * count) / total),
+        );
+        if (this.epoch !== epoch || entry.geometry !== geometry) throw new CancelledError();
+        values.set(entry, quick ? { full: null, proxy: out } : { full: out, proxy: null });
+        all.push(out);
+        before += count;
+      }
+      const joined = join(all);
+      const stats = heatStats(joined);
+      if (!stats.count) throw new Error('一处拔模角也没算出来：网格没有可用的法线。');
+      const weights = join(areas);
+      this.heat = { kind: 'draft', mode, proxy: onProxies(entries, mode), stats, values: joined, despeckled: 0, ms: performance.now() - start, normals, weights, draft: { pull, name, detail, turn: this.turnOf() } };
+      // the least draft and the colour range are the user's (degrees, the same for any model)
+      const tol = Math.min(45, Math.max(0, Number(this.el.draftMin.value) || 0));
+      this.scale = { kind: 'draft', tol, range: Math.min(90, Math.max(tol + 1, Number(this.el.draftRange.value) || 15)) };
+      this.writeScaleInputs();
+      setHeatScale(this.scale);
+      model.setHeat(values, this.heat.proxy, 'draft');
+      this.host.heatChanged();
+      this.placeArrow();
+      this.el.draftStatus.innerHTML = '';
+      this.viewer.requestRender();
+    } catch (e) {
+      this.fail('draft', e);
+    } finally {
+      this.end();
+    }
+  }
+
+  /** An arrow through the model along the pull direction of the draft result shown (none otherwise). */
+  private placeArrow(): void {
+    if (this.arrow) {
+      this.arrow.removeFromParent();
+      this.arrow.dispose();
+      this.arrow = null;
+    }
+    const d = this.heat?.draft;
+    const model = this.model;
+    if (d && model) {
+      const box = model.boxOf(model.tree, true);
+      if (!box.isEmpty()) {
+        const ball = box.getBoundingSphere(new THREE.Sphere());
+        const length = ball.radius * 1.45;
+        this.arrow = new THREE.ArrowHelper(d.pull, ball.center, length, 0x1d2330, length * 0.12, length * 0.05);
+        this.arrow.renderOrder = 5;
+        this.viewer.scene.add(this.arrow);
+      }
+    }
+    this.viewer.requestRender();
+  }
+
+  // ---------------------------------------------------------------------------
+  // curvature
+  // ---------------------------------------------------------------------------
+
+  private async runCurvature(): Promise<void> {
+    const model = this.model;
+    if (!model || this.busy || this.host.otherBusy()) return;
+    const entries = this.shownEntries(model);
+    if (!entries.length) return;
+    const mode = this.curvatureMode;
+    // the radius asked for (root-frame units)
+    const wanted = Math.max(0, Number(this.el.curvatureRadius.value) || 0) / this.k;
+    this.begin('curvature');
+    const epoch = this.epoch;
+    const start = performance.now();
+    let p = 0;
+    this.follow('curvature', '正在计算曲率…', () => p);
+    try {
+      const principal = new Map<GeometryEntry, HeatValues>();
+      const normals = new Map<GeometryEntry, Float32Array>();
+      const areas: Float32Array[] = [];
+      const counts = entries.map((e) => (mode === 'quick' && e.proxyVertices ? e.proxyVertices.length : e.data.position.length / 3));
+      const total = counts.reduce((s, n) => s + n, 0) || 1;
+      let before = 0;
+      let radius = 0;
+      let finest = false;
+      let wider = 0;
+      let widest = 0;
+      for (const [i, entry] of entries.entries()) {
+        const { data, geometry } = entry;
+        const quick = mode === 'quick' && !!entry.proxyVertices;
+        const vertices = quick ? entry.proxyVertices : null;
+        const normal = data.normal ?? vertexNormals(data.position, data.index);
+        normals.set(entry, normal);
+        const rec = this.shownRecord(entry);
+        const s = this.nodeScale(rec);
+        const r = this.curvatureRadius(rec, wanted);
+        // a fit tells of the surface within its radius, no farther: the vertices around a large flat triangle (a
+        // planar cut) would otherwise lend it the sharp curvature of its rim
+        const area = this.areasOf(entry, quick);
+        const disc = Math.PI * (r * s) ** 2;
+        for (let j = 0; j < area.length; j++) if (area[j] > disc) area[j] = disc;
+        areas.push(area);
+        if (r * s > wanted * (1 + 1e-6)) finest = true;
+        radius = Math.max(radius, r * s);
+        const edge = this.edgeOf(data);
+        const count = counts[i];
+        const k12 = await this.lanes(
+          count,
+          (from, to, onProgress) => runTask({ kind: 'curvature', position: data.position, normal, vertices, from, to, radius: r, edge }, { onProgress }),
+          (f) => (p = (before + f * count) / total),
+          2,
+          (lane) => {
+            wider += lane.wider;
+            widest = Math.max(widest, lane.widest * s);
+          },
+        );
+        if (this.epoch !== epoch || entry.geometry !== geometry) throw new CancelledError();
+        // per root-frame unit
+        if (Math.abs(s - 1) > 1e-9) for (let j = 0; j < k12.length; j++) if (hasValue(k12[j])) k12[j] /= s;
+        principal.set(entry, quick ? { full: null, proxy: k12 } : { full: k12, proxy: null });
+        before += count;
+      }
+      const setup = { principal, wanted, radius, finest, wider, widest, show: this.curvatureShow };
+      this.showCurvature(mode, onProxies(entries, mode), setup, normals, join(areas), performance.now() - start);
+      this.el.curvatureStatus.innerHTML = '';
+    } catch (e) {
+      this.fail('curvature', e);
+    } finally {
+      this.end();
+    }
+  }
+
+  /** The neighbourhood radius for a mesh (geometry units): the one asked for (root-frame units), or the finest the mesh allows. */
+  private curvatureRadius(rec: MeshRecord, wanted: number): number {
+    return Math.max(wanted / this.nodeScale(rec), this.edgeOf(rec.entry.data) * FINEST);
+  }
+
+  /** Shows a curvature result as the quantity chosen (`c.show`), on a scale fitted to it. */
+  private showCurvature(mode: Mode, proxy: boolean, c: CurvatureSetup, normals: Map<GeometryEntry, Float32Array> | undefined, weights: Float32Array, ms: number): void {
+    const model = this.model!;
+    const values = new Map<GeometryEntry, HeatValues>();
+    const all: Float32Array[] = [];
+    for (const [entry, k] of c.principal) {
+      const src = (k.full ?? k.proxy)!;
+      const out = new Float32Array(src.length / 2);
+      for (let j = 0; j < out.length; j++) out[j] = curvatureValue(src[j * 2], src[j * 2 + 1], c.show);
+      values.set(entry, k.full ? { full: out, proxy: null } : { full: null, proxy: out });
+      all.push(out);
+    }
+    const joined = join(all);
+    const stats = heatStats(joined);
+    if (!stats.count) throw new Error('一处曲率也没算出来：网格太稀，或者没有可用的法线。');
+    this.heat = { kind: 'curvature', mode, proxy, stats, values: joined, despeckled: 0, ms, normals, weights, curvature: c };
+    // the colours span the curvature of 90% of the surface (the sharpest tenth, creases and rims, saturates); a tenth
+    // of that counts as flat
+    const k = this.k;
+    const range = niceStep(weightedQuantiles(joined, weights, [0.9], true)[0] / k) * k;
+    this.scale = { kind: 'curvature', range, tol: range / 10 };
+    this.writeScaleInputs();
+    setHeatScale(this.scale);
+    model.setHeat(values, proxy, 'curvature');
+    this.host.heatChanged();
+    this.placeArrow();
+    this.render();
+    this.viewer.requestRender();
+  }
+
+  private setCurvatureShow(show: CurvatureShow): void {
+    this.curvatureShow = show;
+    const h = this.heat;
+    if (h?.curvature && h.weights && h.curvature.show !== show && !this.busy) this.showCurvature(h.mode, h.proxy, { ...h.curvature, show }, h.normals, h.weights, h.ms);
+    else this.render();
   }
 
   // ---------------------------------------------------------------------------
@@ -929,6 +1330,7 @@ export class AnalysisPanel {
       this.writeScaleInputs();
       setHeatScale(this.scale);
       model.setHeat(values, this.heat.proxy, 'deviation');
+      this.placeArrow();
       this.host.heatChanged();
       this.el.compareStatus.innerHTML = '';
       this.viewer.requestRender();
@@ -991,6 +1393,13 @@ export class AnalysisPanel {
     } else if (s?.kind === 'deviation') {
       this.el.compareTol.value = f(s.tol);
       this.el.compareRange.value = f(s.range);
+    } else if (s?.kind === 'curvature') {
+      const c = (v: number) => String(Number((v / k).toPrecision(3)));
+      this.el.curvatureTol.value = c(s.tol);
+      this.el.curvatureRange.value = c(s.range);
+    } else if (s?.kind === 'draft') {
+      this.el.draftMin.value = String(s.tol);
+      this.el.draftRange.value = String(s.range);
     }
   }
 
@@ -1005,11 +1414,23 @@ export class AnalysisPanel {
       const hi = num(this.el.thicknessHi);
       if (!Number.isFinite(lo) || !Number.isFinite(hi) || hi <= lo) return;
       this.scale = { kind: 'thickness', lo, hi };
-    } else {
+    } else if (s.kind === 'deviation') {
       const tol = Math.max(0, num(this.el.compareTol));
       const range = num(this.el.compareRange);
       if (!Number.isFinite(tol) || !(range > 0)) return;
       this.scale = { kind: 'deviation', tol, range };
+    } else if (s.kind === 'curvature') {
+      // per mm in the inputs
+      const tol = Math.max(0, Number(this.el.curvatureTol.value) * k);
+      const range = Number(this.el.curvatureRange.value) * k;
+      if (!Number.isFinite(tol) || !(range > 0)) return;
+      this.scale = { kind: 'curvature', tol, range };
+    } else {
+      // degrees
+      const tol = Math.min(89, Math.max(0, Number(this.el.draftMin.value)));
+      const range = Math.min(90, Number(this.el.draftRange.value));
+      if (!Number.isFinite(tol) || !(range > 0)) return;
+      this.scale = { kind: 'draft', tol, range };
     }
     setHeatScale(this.scale);
     this.renderHeat();
@@ -1019,12 +1440,18 @@ export class AnalysisPanel {
 
   private renderHeat(): void {
     const h = this.model ? this.heat : null;
-    const thickness = h?.kind === 'thickness' ? h : null;
-    const deviation = h?.kind === 'deviation' ? h : null;
-    this.el.thicknessScale.hidden = !thickness;
-    this.el.compareScale.hidden = !deviation;
-    this.el.thicknessResult.innerHTML = thickness ? this.heatSummary(thickness) : '';
-    this.el.compareResult.innerHTML = deviation ? this.heatSummary(deviation) : '';
+    const el = this.el;
+    const panes: [HeatKind, HTMLElement, HTMLElement][] = [
+      ['thickness', el.thicknessScale, el.thicknessResult],
+      ['deviation', el.compareScale, el.compareResult],
+      ['draft', el.draftScale, el.draftResult],
+      ['curvature', el.curvatureScale, el.curvatureResult],
+    ];
+    for (const [kind, scale, result] of panes) {
+      const mine = h?.kind === kind ? h : null;
+      scale.hidden = !mine;
+      result.innerHTML = mine ? this.heatSummary(mine) : '';
+    }
   }
 
   private heatSummary(h: HeatResult): string {
@@ -1036,7 +1463,9 @@ export class AnalysisPanel {
     const missing = s.missing ? `${fmtInt(s.missing)} 个（${((100 * s.missing) / Math.max(1, total)).toFixed(1)}%）` : '无';
     const scope = h.proxy ? '快速（代理顶点）' : h.mode === 'full' ? '精确（全部顶点）' : '全部顶点';
     let rows: string;
-    if (h.kind === 'thickness') {
+    if (h.kind === 'draft' || h.kind === 'curvature') {
+      rows = (h.kind === 'draft' ? this.draftRows(h) : this.curvatureRows(h)) + (s.missing ? `<dt>无值</dt><dd>${missing}</dd>` : '');
+    } else if (h.kind === 'thickness') {
       rows = `<dt>薄处</dt><dd>2% 的顶点薄于 ${len(s.p02)}</dd><dt>中位</dt><dd>${len(s.p50)}</dd><dt>厚处</dt><dd>2% 的顶点厚于 ${len(s.p98)}</dd><dt>极值</dt><dd class="muted">${len(s.min)} – ${len(s.max)}</dd><dt>无值</dt><dd>${missing}</dd>`;
     } else {
       const scale = this.scale?.kind === 'deviation' ? this.scale : null;
@@ -1050,24 +1479,106 @@ export class AnalysisPanel {
     return `<dl>${rows}</dl>${this.histogramHtml(h)}<div class="muted small-note">${scope} · ${fmtInt(total)} 个顶点${cleaned} · 用时 ${fmtSeconds(h.ms)}</div>`;
   }
 
+  /** Curvature per root-frame unit, as shown: per mm, signed, 3 digits. */
+  private curvatureText(v: number): string {
+    const x = v / this.k;
+    return `${x > 0 ? '+' : x < 0 ? '−' : ''}${Number(Math.abs(x).toPrecision(3))} /mm`;
+  }
+
+  private draftRows(h: HeatResult): string {
+    const d = h.draft!;
+    const tol = this.scale?.kind === 'draft' ? this.scale.tol : 0;
+    // shares of the surface (by area)
+    const w = h.weights!;
+    let plus = 0;
+    let minus = 0;
+    let low = 0;
+    let blocked = 0;
+    for (let i = 0; i < h.values.length; i++) {
+      const v = h.values[i];
+      if (!hasValue(v)) continue;
+      if (isUndercut(v)) blocked += w[i];
+      else if (v >= tol) plus += w[i];
+      else if (v <= -tol) minus += w[i];
+      else low += w[i];
+    }
+    const n = plus + minus + low + blocked;
+    const axis = !!AXES[d.name];
+    const name = esc(dirName(d.name));
+    const back = esc(dirName(d.name.startsWith('-') ? '+' + d.name.slice(1) : '-' + d.name.slice(1)));
+    const vector = `(${[d.pull.x, d.pull.y, d.pull.z].map((v) => v.toFixed(2)).join(', ')})`;
+    const detail = d.detail > 0 ? `忽略 ${esc(formatLength(d.detail * this.k, 2))} 以下的起伏` : '按原始法线';
+    const area = (a: number) => (a ? ` <span class="muted">（${esc(formatArea(a * this.k ** 2))}）</span>` : '');
+    return (
+      `<dt>方向</dt><dd>${axis ? name : `视角 <span class="muted">${vector}</span>`} · <span class="muted">${detail}</span></dd>` +
+      `<dt>${axis ? `朝 ${name}` : '朝脱模方向'}</dt><dd>${share(plus, n)}</dd>` +
+      `<dt>${axis ? `朝 ${back}` : '朝反方向'}</dt><dd>${share(minus, n)}</dd>` +
+      `<dt>拔模不足</dt><dd>${share(low, n)} <span class="muted">（小于 ${Number(tol.toPrecision(3))}°）</span></dd>` +
+      `<dt>倒扣</dt><dd>${blocked ? `<span class="warn">${share(blocked, n)}</span>` : '无'}${area(blocked)}</dd>`
+    );
+  }
+
+  private curvatureRows(h: HeatResult): string {
+    const c = h.curvature!;
+    const s = h.stats;
+    const tol = this.scale?.kind === 'curvature' ? this.scale.tol : 0;
+    // shares of the surface (by area)
+    const w = h.weights!;
+    let convex = 0;
+    let concave = 0;
+    let n = 0;
+    for (let i = 0; i < h.values.length; i++) {
+      const v = h.values[i];
+      if (!hasValue(v)) continue;
+      n += w[i];
+      if (v > tol) convex += w[i];
+      else if (v < -tol) concave += w[i];
+    }
+    const [p02, p98] = weightedQuantiles(h.values, w, [0.02, 0.98]);
+    const k = this.k;
+    const radius = (v: number) => (c.show === 'max' ? ` <span class="muted">（半径 ${esc(formatLength(k / Math.abs(v), 2))}）</span>` : '');
+    return (
+      `<dt>尺度</dt><dd>${esc(formatLength(c.radius * k, 2))}${c.finest ? ' <span class="muted">（网格允许的最细尺度）</span>' : ''}${
+        c.wider ? `<div class="muted">${share(c.wider, s.count + s.missing)} 的顶点处网格太稀，放大到最多 ${esc(formatLength(c.widest * k, 2))}</div>` : ''
+      }</dd>` +
+      `<dt>凸</dt><dd>${share(convex, n)}</dd>` +
+      `<dt>凹</dt><dd>${share(concave, n)}</dd>` +
+      `<dt>平坦</dt><dd>${share(n - convex - concave, n)} <span class="muted">（|曲率| ≤ ${esc(this.curvatureText(tol).replace('+', ''))}）</span></dd>` +
+      (p98 > tol ? `<dt>最凸</dt><dd>2% 的表面 ≥ ${esc(this.curvatureText(p98))}${radius(p98)}</dd>` : '') +
+      (p02 < -tol ? `<dt>最凹</dt><dd>2% 的表面 ≤ ${esc(this.curvatureText(p02))}${radius(p02)}</dd>` : '')
+    );
+  }
+
   private histogramHtml(h: HeatResult): string {
     const s = this.scale;
     if (!s) return '';
     const bins = 32;
     const lo = s.kind === 'thickness' ? s.lo : -s.range;
     const hi = s.kind === 'thickness' ? s.hi : s.range;
-    const counts = histogram(h.values, lo, hi, bins);
-    const max = Math.max(1, ...counts);
+    let values = h.values;
+    if (s.kind === 'draft') {
+      values = new Float32Array(h.values.length);
+      for (let i = 0; i < values.length; i++) values[i] = isUndercut(h.values[i]) ? NO_VALUE : h.values[i];
+    }
+    const counts = histogram(values, lo, hi, bins, h.weights);
+    const all = counts.reduce((a, b) => a + b, 0) || 1;
+    const max = Math.max(...counts) || 1;
     const colour = (t: number) => {
       if (s.kind === 'thickness') return SEQUENTIAL[Math.min(SEQUENTIAL.length - 1, Math.floor(t * SEQUENTIAL.length))];
       const v = lo + t * (hi - lo);
-      if (Math.abs(v) <= s.tol) return DIVERGING.inside;
       const far = Math.abs(v) > (s.tol + s.range) / 2;
+      if (s.kind === 'draft') {
+        if (Math.abs(v) < s.tol) return DRAFT.low;
+        return v > 0 ? DRAFT.plus[far ? 1 : 0] : DRAFT.minus[far ? 0 : 1];
+      }
+      if (Math.abs(v) <= s.tol) return DIVERGING.inside;
       return v > 0 ? DIVERGING.above[far ? 1 : 0] : DIVERGING.below[far ? 0 : 1];
     };
-    const bars = Array.from(counts, (n, i) => `<div style="height:${n ? Math.max(4, (100 * n) / max).toFixed(1) : 0}%;background:${colour((i + 0.5) / bins)}" title="${fmtInt(n)}"></div>`).join('');
+    const tip = (n: number) => (h.weights ? share(n, all) : fmtInt(n));
+    const bars = Array.from(counts, (n, i) => `<div style="height:${n ? Math.max(4, (100 * n) / max).toFixed(1) : 0}%;background:${colour((i + 0.5) / bins)}" title="${tip(n)}"></div>`).join('');
     const k = this.k;
-    const f = (v: number) => esc(formatLength(v * k, 2));
+    const f = (v: number) =>
+      esc(s.kind === 'draft' ? `${v > 0 ? '+' : v < 0 ? '−' : ''}${Math.abs(v)}°` : s.kind === 'curvature' ? this.curvatureText(v) : formatLength(v * k, 2));
     return `<div class="histogram" aria-hidden="true">${bars}</div><div class="histogram-axis"><span>${f(lo)}</span><span>${f(hi)}</span></div>`;
   }
 
@@ -1079,14 +1590,31 @@ export class AnalysisPanel {
       return;
     }
     const k = this.k;
+    // shown units: mm, degrees, or per mm
     const n = (v: number) => {
-      const x = Number((v * k).toPrecision(3));
-      return `${x > 0 && s.kind === 'deviation' ? '+' : ''}${x}`;
+      const x = Number((s.kind === 'draft' ? v : s.kind === 'curvature' ? v / k : v * k).toPrecision(3));
+      return `${x > 0 && s.kind !== 'thickness' ? '+' : x < 0 ? '−' : ''}${Math.abs(x)}`;
     };
     let ticks: [number, string][];
     let title: string;
     let note: string;
-    if (s.kind === 'thickness') {
+    if (s.kind === 'draft' || s.kind === 'curvature') {
+      const t = (Math.min(s.tol, s.range) / s.range) * 50;
+      ticks = [
+        [0, n(-s.range)],
+        [50, '0'],
+        [100, n(s.range)],
+      ];
+      if (t > 8 && t < 42) ticks.splice(1, 1, [50 - t, n(-s.tol)], [50 + t, n(s.tol)]);
+      if (s.kind === 'draft') {
+        const name = this.heat.draft?.name ?? '';
+        title = `拔模角（°，${AXES[name] ? `沿 ${esc(dirName(name))} ` : '沿视角'}脱模）`;
+        note = `<i style="background:${DRAFT.low}"></i>不足 ${n(s.tol).replace('+', '')}°　<i style="background:${DRAFT.undercut}"></i>倒扣　<i style="background:${NO_VALUE_COLOR}"></i>无值`;
+      } else {
+        title = `${this.heat.curvature?.show === 'max' ? '最大曲率' : '平均曲率'}（1/mm，正凸负凹）`;
+        note = `<i style="background:${DIVERGING.inside}"></i>平坦 ±${n(s.tol).replace('+', '')} 以内　<i style="background:${NO_VALUE_COLOR}"></i>无值`;
+      }
+    } else if (s.kind === 'thickness') {
       title = '厚度（mm）';
       ticks = [
         [0, n(s.lo)],
@@ -1140,12 +1668,8 @@ export class AnalysisPanel {
     if (!model || !h) return this.hideTip();
     const hit = pick(this.viewer, model, x, y, this.host.clip());
     if (!hit || hit.cap) return this.hideTip();
-    const v = h.kind === 'thickness' ? (this.shownAt(hit) ?? this.thicknessAtHit(hit)) : this.deviationAtHit(hit);
-    const k = this.k;
-    let text: string;
-    if (!hasValue(v)) text = h.kind === 'thickness' ? '厚度：没找到对面' : '偏差：太远，没有对应';
-    else if (h.kind === 'thickness') text = `厚度 ${formatLength(v * k, 2)}`;
-    else text = `偏差 ${v > 0 ? '+' : v < 0 ? '−' : ''}${formatLength(Math.abs(v) * k, 3)}${this.scale?.kind === 'deviation' && Math.abs(v) <= this.scale.tol ? '（公差内）' : ''}`;
+    const text = this.tipText(h, hit);
+    if (text === null) return this.hideTip();
     const r = this.viewer.container.getBoundingClientRect();
     const tip = this.el.tip;
     tip.textContent = text;
@@ -1154,6 +1678,97 @@ export class AnalysisPanel {
     const top = y - r.top + 16 + tip.offsetHeight > r.height ? y - r.top - tip.offsetHeight - 10 : y - r.top + 16;
     tip.style.left = `${left}px`;
     tip.style.top = `${top}px`;
+  }
+
+  private tipText(h: HeatResult, hit: PickHit): string | null {
+    const k = this.k;
+    const s = this.scale;
+    if (h.kind === 'draft') {
+      const v = this.cornerAt(hit) ?? this.draftAtHit(h, hit);
+      if (v === null) return null;
+      if (!hasValue(v)) return '拔模角：无值';
+      const a = draftAngle(v);
+      const angle = `${a > 0 ? '+' : a < 0 ? '−' : ''}${Math.abs(a).toFixed(1)}°`;
+      if (isUndercut(v)) return `倒扣：拔模角 ${angle}，沿脱模方向被挡住`;
+      const tol = s?.kind === 'draft' ? s.tol : 0;
+      return `拔模角 ${angle}${Math.abs(a) < tol ? `（不足 ${tol}°）` : a > 0 ? '' : '（由反方向脱模）'}`;
+    }
+    if (h.kind === 'curvature') {
+      const v = this.shownAt(hit) ?? this.curvatureAtHit(h, hit);
+      if (v === null) return null;
+      const label = h.curvature?.show === 'max' ? '最大曲率' : '平均曲率';
+      if (!hasValue(v)) return `${label}：无值`;
+      const tol = s?.kind === 'curvature' ? s.tol : 0;
+      const kind = v > tol ? '凸' : v < -tol ? '凹' : '平坦';
+      const radius = h.curvature?.show === 'max' && Math.abs(v) > tol ? `，半径 ${formatLength(k / Math.abs(v), 2)}` : '';
+      return `${label} ${this.curvatureText(v)}（${kind}${radius}）`;
+    }
+    const v = h.kind === 'thickness' ? (this.shownAt(hit) ?? this.thicknessAtHit(hit)) : this.deviationAtHit(hit);
+    if (!hasValue(v)) return h.kind === 'thickness' ? '厚度：没找到对面' : '偏差：太远，没有对应';
+    if (h.kind === 'thickness') return `厚度 ${formatLength(v * k, 2)}`;
+    return `偏差 ${v > 0 ? '+' : v < 0 ? '−' : ''}${formatLength(Math.abs(v) * k, 3)}${s?.kind === 'deviation' && Math.abs(v) <= s.tol ? '（公差内）' : ''}`;
+  }
+
+  /**
+   * The value at the corner nearest the cursor (a precise result on the full mesh): for draft angles, which don't
+   * interpolate (an undercut corner next to a clear one).
+   */
+  private cornerAt(hit: PickHit): number | null {
+    if (!this.model || this.model.heatProxyOnly) return null;
+    const g = hit.rec.entry.geometry;
+    const heat = g.getAttribute('heat');
+    const index = g.getIndex();
+    if (!heat || !index) return null;
+    const pos = g.getAttribute('position');
+    const local = hit.point.clone().applyMatrix4(hit.rec.mesh.matrixWorld.clone().invert());
+    const corner = new THREE.Vector3();
+    let best = -1;
+    let bestD = Infinity;
+    for (let j = 0; j < 3; j++) {
+      const id = index.getX(hit.triangle * 3 + j);
+      const d = corner.fromBufferAttribute(pos, id).distanceToSquared(local);
+      if (d < bestD) [best, bestD] = [id, d];
+    }
+    return heat.getX(best);
+  }
+
+  /** The hit point (geometry frame) and the vertex normals interpolated there (unit). */
+  private hitFrame(hit: PickHit, normals: Float32Array): { local: THREE.Vector3; n: THREE.Vector3 } {
+    const g = hit.rec.entry.geometry;
+    const local = hit.point.clone().applyMatrix4(hit.rec.mesh.matrixWorld.clone().invert());
+    const index = g.getIndex()!;
+    const pos = g.getAttribute('position');
+    const ids = [0, 1, 2].map((j) => index.getX(hit.triangle * 3 + j));
+    const [A, B, C] = ids.map((id) => new THREE.Vector3().fromBufferAttribute(pos, id));
+    const w = THREE.Triangle.getBarycoord(local, A, B, C, new THREE.Vector3()) ?? new THREE.Vector3(1 / 3, 1 / 3, 1 / 3);
+    const n = new THREE.Vector3();
+    [w.x, w.y, w.z].forEach((wi, j) => n.add(new THREE.Vector3().fromArray(normals, ids[j] * 3).multiplyScalar(wi)));
+    if (n.lengthSq() < 1e-20) THREE.Triangle.getNormal(A, B, C, n);
+    return { local, n: n.normalize() };
+  }
+
+  /** Draft angle under the cursor, computed there (a quick result: the colours are on the proxies). */
+  private draftAtHit(h: HeatResult, hit: PickHit): number | null {
+    const entry = hit.rec.entry;
+    const bvh = entry.geometry.boundsTree as MeshBVH | undefined;
+    const normals = h.normals?.get(entry);
+    if (!bvh || !normals || !h.draft) return null;
+    const { local, n } = this.hitFrame(hit, normals);
+    return draftAt(bvh, entry.data.position, normals, entry.data.index, local, n, this.draftOptions(hit.rec, h.draft.pull, h.draft.detail));
+  }
+
+  /** Curvature under the cursor (per root-frame unit), computed there (a quick result: the colours are on the proxies). */
+  private curvatureAtHit(h: HeatResult, hit: PickHit): number | null {
+    const entry = hit.rec.entry;
+    const bvh = entry.geometry.boundsTree as MeshBVH | undefined;
+    const normals = h.normals?.get(entry);
+    const c = h.curvature;
+    if (!bvh || !normals || !c) return null;
+    const { local, n } = this.hitFrame(hit, normals);
+    const k12 = curvatureAt(bvh, entry.data.position, normals, entry.data.index, local, n, this.curvatureRadius(hit.rec, c.wanted));
+    if (!k12) return NO_VALUE;
+    const s = this.nodeScale(hit.rec);
+    return curvatureValue(k12[0] / s, k12[1] / s, c.show);
   }
 
   /** The value drawn under the cursor (a precise result on the full mesh), interpolated over the triangle hit. */
@@ -1220,6 +1835,11 @@ function share(part: number, total: number): string {
   if (part <= 0) return '0%';
   const p = (100 * part) / total;
   return `${(p > 99.9 ? Math.min(p, 99.99) : p < 0.1 ? Math.max(p, 0.01) : p).toFixed(p > 99.9 || p < 0.1 ? 2 : 1)}%`;
+}
+
+/** Two turns (rotation and mirror, no scale) are the same, to rounding. */
+function sameTurn(a: THREE.Matrix3, b: THREE.Matrix3): boolean {
+  return a.elements.every((v, i) => Math.abs(v - b.elements[i]) < 1e-6);
 }
 
 /** The heat map is on the proxies only: quick mode and some geometry has one. */

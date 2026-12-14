@@ -87,7 +87,7 @@
             <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 15.5 8 4l4.5 8 2-3.5 3 7zM3 15.5h14.5" /></svg>
             处理
           </button>
-          <button class="btn toggle" data-action="analysis" title="网格检查（破洞 / 非流形 / 碎块）、壁厚热力图、与另一个版本的偏差">
+          <button class="btn toggle" data-action="analysis" title="网格检查（破洞 / 非流形 / 碎块）、壁厚、与另一个版本的偏差、拔模角、曲率">
             <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 16.5h14M5 13.5V9M8.5 13.5V5M12 13.5v-3M15.5 13.5V7" /></svg>
             分析
           </button>
@@ -212,7 +212,7 @@
             <tr><td>W / X / B</td><td>线框 / X 光 / 背面</td></tr>
             <tr><td>M / C / L</td><td>测量 / 剖切 / 标注</td></tr>
             <tr><td>Shift + 单击</td><td>测量时吸附到最近的顶点</td></tr>
-            <tr><td>悬停</td><td>显示热力图时，读出光标处的厚度或偏差</td></tr>
+            <tr><td>悬停</td><td>显示热力图时，读出光标处的厚度、偏差、拔模角或曲率</td></tr>
             <tr><td>P</td><td>透视与正交</td></tr>
             <tr><td>Esc</td><td>取消当前操作 / 清除选择</td></tr>
           </table>
@@ -312,9 +312,11 @@
         <section class="card" id="analysis-card" hidden>
           <h2>分析<button class="icon-btn" data-action="analysis" title="关闭">✕</button></h2>
           <div class="seg small tabs" id="analysis-tabs" role="tablist" aria-label="分析类型">
-            <button data-tab="check" role="tab">网格检查</button>
-            <button data-tab="thickness" role="tab">厚度</button>
-            <button data-tab="compare" role="tab">版本对比</button>
+            <button data-tab="check" role="tab" title="网格检查：破洞、非流形边、碎块">检查</button>
+            <button data-tab="thickness" role="tab" title="壁厚">厚度</button>
+            <button data-tab="compare" role="tab" title="版本对比：与另一个版本的偏差">对比</button>
+            <button data-tab="draft" role="tab" title="拔模角与倒扣">拔模</button>
+            <button data-tab="curvature" role="tab" title="曲率">曲率</button>
           </div>
 
           <div data-pane="check">
@@ -404,6 +406,103 @@
                 <span class="muted">±</span>
                 <input type="number" id="compare-range" min="0" step="0.1" class="inline-num" aria-label="色标范围" />
                 <span class="muted">mm</span>
+              </div>
+            </div>
+          </div>
+          <div data-pane="draft" hidden>
+            <p class="muted small-note">选好脱模方向，按每处表面和它的夹角上色：绿色朝脱模方向，蓝色朝反方向（由另一半模具脱开），黄色接近竖直、拔模角不够，红色是倒扣：沿脱模方向被模型自己挡住，两半模具都脱不开。</p>
+            <div class="row">
+              <span class="label">方向</span>
+              <div class="seg small" id="draft-dir" role="group" aria-label="脱模方向">
+                <button data-dir="+X">+X</button>
+                <button data-dir="-X">−X</button>
+                <button data-dir="+Y">+Y</button>
+                <button data-dir="-Y">−Y</button>
+                <button data-dir="+Z">+Z</button>
+                <button data-dir="-Z">−Z</button>
+              </div>
+            </div>
+            <div class="row">
+              <span class="label"></span>
+              <button class="btn small" data-action="draft-view" title="脱模方向取从模型指向你的方向：正对着你的面是正拔模">用当前视角</button>
+              <span class="muted" id="draft-dir-note"></span>
+            </div>
+            <div class="row">
+              <span class="label">细节</span>
+              <span class="muted">忽略小于</span>
+              <input type="number" id="draft-detail" min="0" step="0.5" class="inline-num" aria-label="忽略的起伏大小" />
+              <span class="muted">mm 的起伏</span>
+            </div>
+            <div class="row">
+              <span class="label">精度</span>
+              <div class="seg small" id="draft-mode" role="group" aria-label="精度">
+                <button data-mode="quick">快速</button>
+                <button data-mode="full">精确</button>
+              </div>
+            </div>
+            <p class="muted small-note" id="draft-note"></p>
+            <div class="btn-row">
+              <button class="btn primary small" data-action="draft-run" id="draft-run">计算拔模角</button>
+              <button class="btn small" data-action="analysis-cancel" hidden>取消</button>
+            </div>
+            <div id="draft-status" class="info task-status"></div>
+            <div id="draft-result" class="info"></div>
+            <div id="draft-scale" hidden>
+              <div class="row">
+                <span class="label">要求</span>
+                <span class="muted">拔模角 ≥</span>
+                <input type="number" id="draft-min" value="3" min="0" max="45" step="0.5" class="inline-num" aria-label="最小拔模角" />
+                <span class="muted">°</span>
+              </div>
+              <div class="row">
+                <span class="label">色标</span>
+                <span class="muted">±</span>
+                <input type="number" id="draft-range" value="15" min="1" max="90" step="1" class="inline-num" aria-label="色标范围" />
+                <span class="muted">°</span>
+              </div>
+            </div>
+          </div>
+
+          <div data-pane="curvature" hidden>
+            <p class="muted small-note">按表面弯曲的程度上色：红色凸、蓝色凹、绿色接近平坦。尺度是取样的范围：比它小的起伏（毛孔、细纹）被平均掉；填 0 用网格允许的最细尺度。</p>
+            <div class="row">
+              <span class="label">尺度</span>
+              <input type="number" id="curvature-radius" min="0" step="0.5" class="inline-num" aria-label="取样半径" />
+              <span class="muted">mm</span>
+            </div>
+            <div class="row">
+              <span class="label">显示</span>
+              <div class="seg small" id="curvature-show" role="group" aria-label="显示哪种曲率">
+                <button data-show="mean" title="两个方向弯曲的平均：凸为正、凹为负，马鞍形接近 0">平均曲率</button>
+                <button data-show="max" title="弯得最厉害的那个方向：它的倒数就是那里最小的曲率半径">最大曲率</button>
+              </div>
+            </div>
+            <div class="row">
+              <span class="label">精度</span>
+              <div class="seg small" id="curvature-mode" role="group" aria-label="精度">
+                <button data-mode="quick">快速</button>
+                <button data-mode="full">精确</button>
+              </div>
+            </div>
+            <p class="muted small-note" id="curvature-note"></p>
+            <div class="btn-row">
+              <button class="btn primary small" data-action="curvature-run" id="curvature-run">计算曲率</button>
+              <button class="btn small" data-action="analysis-cancel" hidden>取消</button>
+            </div>
+            <div id="curvature-status" class="info task-status"></div>
+            <div id="curvature-result" class="info"></div>
+            <div id="curvature-scale" hidden>
+              <div class="row">
+                <span class="label">平坦</span>
+                <span class="muted">|曲率| ≤</span>
+                <input type="number" id="curvature-tol" min="0" step="0.01" class="inline-num" aria-label="算作平坦的曲率上限" />
+                <span class="muted">/mm</span>
+              </div>
+              <div class="row">
+                <span class="label">色标</span>
+                <span class="muted">±</span>
+                <input type="number" id="curvature-range" min="0" step="0.05" class="inline-num" aria-label="色标范围" />
+                <span class="muted">/mm</span>
               </div>
             </div>
           </div>

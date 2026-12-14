@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
+import { UNDERCUT } from '../src/core/analysis/draft';
 import { NO_VALUE } from '../src/core/analysis/heat';
 import { linear16ToSrgb8 } from '../src/core/export/common';
-import { DIVERGING, heatVertexColors, NO_VALUE_COLOR, SEQUENTIAL, setHeatScale } from '../src/viewer/heatmap';
+import { DIVERGING, DRAFT, heatVertexColors, legendGradient, NO_VALUE_COLOR, SEQUENTIAL, setHeatScale } from '../src/viewer/heatmap';
 
 /** vertex i of exported colours, as the sRGB bytes a PLY gets */
 const rgb = (c: Uint16Array, i: number) => [0, 1, 2].map((k) => linear16ToSrgb8(c[i * 4 + k]));
@@ -35,6 +36,37 @@ describe('heat map colours for export', () => {
     expectColor(c, 6, DIVERGING.below[1]);
     expectColor(c, 7, DIVERGING.below[0]);
     expectColor(c, 8, DIVERGING.below[0]);
+  });
+
+  it('curvature: the diverging scale, flat within the tolerance', () => {
+    setHeatScale({ kind: 'curvature', range: 0.2, tol: 0.02 });
+    const c = heatVertexColors([0, 0.02, -0.02, 0.2, -0.2, 0.5, -0.5]);
+    for (const i of [0, 1, 2]) expectColor(c, i, DIVERGING.inside);
+    expectColor(c, 3, DIVERGING.above[1]);
+    expectColor(c, 4, DIVERGING.below[0]);
+    expectColor(c, 5, DIVERGING.above[1]);
+    expectColor(c, 6, DIVERGING.below[0]);
+  });
+
+  it('draft: too little draft, both sides, and undercuts whatever their angle', () => {
+    setHeatScale({ kind: 'draft', range: 15, tol: 3 });
+    const c = heatVertexColors([0, 2.9, -2.9, 3, 15, 40, -3, -15, -40, UNDERCUT + 20, -UNDERCUT - 0.5, UNDERCUT + 0.05, NO_VALUE]);
+    for (const i of [0, 1, 2]) expectColor(c, i, DRAFT.low);
+    expectColor(c, 3, DRAFT.plus[0]);
+    expectColor(c, 4, DRAFT.plus[1]);
+    expectColor(c, 5, DRAFT.plus[1]);
+    expectColor(c, 6, DRAFT.minus[1]);
+    expectColor(c, 7, DRAFT.minus[0]);
+    expectColor(c, 8, DRAFT.minus[0]);
+    for (const i of [9, 10, 11]) expectColor(c, i, DRAFT.undercut);
+    expectColor(c, 12, NO_VALUE_COLOR);
+  });
+
+  it('legend stops follow the tolerance', () => {
+    expect(legendGradient({ kind: 'draft', range: 15, tol: 3 })).toBe(
+      `linear-gradient(to right, ${DRAFT.minus[0]} 0%, ${DRAFT.minus[1]} 40%, ${DRAFT.low} 40%, ${DRAFT.low} 60%, ${DRAFT.plus[0]} 60%, ${DRAFT.plus[1]} 100%)`,
+    );
+    expect(legendGradient({ kind: 'curvature', range: 0.2, tol: 0.05 })).toContain(`${DIVERGING.inside} 37.5%, ${DIVERGING.inside} 62.5%`);
   });
 
   it('mixes in linear light, like the shader', () => {

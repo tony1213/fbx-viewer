@@ -1398,6 +1398,8 @@ svg {
 
 .tabs button {
   flex: 1;
+  padding: 0 4px;
+  white-space: nowrap;
 }
 
 .card input.inline-num {

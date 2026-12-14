@@ -54,15 +54,39 @@ export function heatStats(values: Float32Array): HeatStats {
   };
 }
 
-/** Counts of values in `bins` equal steps over [lo, hi] (values outside go to the end bins). */
-export function histogram(values: Float32Array, lo: number, hi: number, bins: number): Uint32Array {
-  const out = new Uint32Array(bins);
+/** Counts (or summed weights) of values in `bins` equal steps over [lo, hi] (values outside go to the end bins). */
+export function histogram(values: Float32Array, lo: number, hi: number, bins: number, weights?: Float32Array): Float64Array {
+  const out = new Float64Array(bins);
   const scale = hi > lo ? bins / (hi - lo) : 0;
   for (let i = 0; i < values.length; i++) {
     const v = values[i];
     if (!hasValue(v)) continue;
     const b = Math.floor((v - lo) * scale);
-    out[b < 0 ? 0 : b >= bins ? bins - 1 : b]++;
+    out[b < 0 ? 0 : b >= bins ? bins - 1 : b] += weights ? weights[i] : 1;
+  }
+  return out;
+}
+
+/**
+ * Weighted quantiles of the values that have one (of |v| with `abs`): for each p, the value below which a share p
+ * of the weight lies (weights such as each vertex's area: shares of the surface, whatever the mesh's density). From
+ * at most about 200,000 of them, spread out.
+ */
+export function weightedQuantiles(values: Float32Array, weights: Float32Array, ps: readonly number[], abs = false): number[] {
+  const step = Math.max(1, Math.floor(values.length / 200_000));
+  const picked: number[] = [];
+  for (let i = 0; i < values.length; i += step) if (hasValue(values[i]) && weights[i] > 0) picked.push(i);
+  if (!picked.length) return ps.map(() => NaN);
+  const v = (i: number) => (abs ? Math.abs(values[i]) : values[i]);
+  picked.sort((a, b) => v(a) - v(b));
+  let total = 0;
+  for (const i of picked) total += weights[i];
+  const out: number[] = [];
+  let k = 0;
+  let below = 0;
+  for (const p of [...ps].map((p, j) => [p, j] as const).sort((a, b) => a[0] - b[0])) {
+    while (k < picked.length - 1 && below + weights[picked[k]] < p[0] * total) below += weights[picked[k++]];
+    out[p[1]] = v(picked[k]);
   }
   return out;
 }

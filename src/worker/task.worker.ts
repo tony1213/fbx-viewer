@@ -1,5 +1,7 @@
 /// <reference lib="webworker" />
+import { curvature } from '../core/analysis/curvature';
 import { deviation } from '../core/analysis/deviation';
+import { draft } from '../core/analysis/draft';
 import { uniqueEdges } from '../core/analysis/edges';
 import { despeckle } from '../core/analysis/heat';
 import { thickness } from '../core/analysis/thickness';
@@ -20,6 +22,14 @@ const progress = (p: number) => {
   lastProgress = now;
   post({ type: 'progress', progress: Math.min(1, p) });
 };
+
+/** The vertices a job covers: `vertices[from..to)`, or from..to themselves when there is no list. */
+function rangeOf(vertices: Uint32Array | null, from: number, to: number): Uint32Array {
+  if (vertices) return vertices.subarray(from, to);
+  const out = new Uint32Array(to - from);
+  for (let i = 0; i < out.length; i++) out[i] = from + i;
+  return out;
+}
 
 async function run(task: Task): Promise<[unknown, Transferable[]]> {
   switch (task.kind) {
@@ -50,12 +60,20 @@ async function run(task: Task): Promise<[unknown, Transferable[]]> {
     }
     case 'thickness': {
       const bvh = deserializeBvh(task.position, task.index, task.bvh);
-      let vertices = task.vertices ? task.vertices.subarray(task.from, task.to) : null;
-      if (!vertices) {
-        vertices = new Uint32Array(task.to - task.from);
-        for (let i = 0; i < vertices.length; i++) vertices[i] = task.from + i;
-      }
+      const vertices = rangeOf(task.vertices, task.from, task.to);
       const values = thickness(bvh, task.position, task.normal, vertices, { near: task.near, far: task.far }, progress) as Float32Array<ArrayBuffer>;
+      return [{ values }, [values.buffer]];
+    }
+    case 'curvature': {
+      const queries = rangeOf(task.vertices, task.from, task.to);
+      const report = { wider: 0, widest: 0 };
+      const values = curvature(task.position, task.normal, queries, { radius: task.radius, edge: task.edge }, progress, report) as Float32Array<ArrayBuffer>;
+      return [{ values, ...report }, [values.buffer]];
+    }
+    case 'draft': {
+      const bvh = deserializeBvh(task.position, task.index, task.bvh);
+      const queries = rangeOf(task.vertices, task.from, task.to);
+      const values = draft(task.position, task.normal, bvh, queries, task.options, progress) as Float32Array<ArrayBuffer>;
       return [{ values }, [values.buffer]];
     }
     case 'despeckle': {

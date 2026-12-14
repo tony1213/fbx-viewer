@@ -168,7 +168,7 @@ export class ExportPanel {
   }
 }
 
-const HEAT_NAME = { thickness: '厚度', deviation: '偏差' } as const;
+const HEAT_NAME = { thickness: '厚度', deviation: '偏差', curvature: '曲率', draft: '拔模角' } as const;
 
 /** File size before writing (OBJ roughly). */
 function estimate(s: ExportSettings, verts: number, tris: number, colors: boolean): number {

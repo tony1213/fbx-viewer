@@ -678,6 +678,30 @@ function sharesControlPoints(cpOfVertex: Uint32Array, cpCount: number): boolean 
   return false;
 }
 
+/** Each vertex's share of the surface: a third of the area of every triangle it is a corner of. */
+export function vertexAreas(position: ArrayLike<number>, index: ArrayLike<number>): Float32Array<ArrayBuffer> {
+  const out = new Float32Array(position.length / 3);
+  for (let t = 0; t + 2 < index.length; t += 3) {
+    const a = index[t];
+    const b = index[t + 1];
+    const c = index[t + 2];
+    const ux = position[b * 3] - position[a * 3];
+    const uy = position[b * 3 + 1] - position[a * 3 + 1];
+    const uz = position[b * 3 + 2] - position[a * 3 + 2];
+    const vx = position[c * 3] - position[a * 3];
+    const vy = position[c * 3 + 1] - position[a * 3 + 1];
+    const vz = position[c * 3 + 2] - position[a * 3 + 2];
+    const x = uy * vz - uz * vy;
+    const y = uz * vx - ux * vz;
+    const z = ux * vy - uy * vx;
+    const third = Math.sqrt(x * x + y * y + z * z) / 6;
+    out[a] += third;
+    out[b] += third;
+    out[c] += third;
+  }
+  return out;
+}
+
 /** Surface area and signed volume (against the local origin; meaningful for closed meshes) of a triangle mesh. */
 export function surfaceMetrics(position: ArrayLike<number>, index: ArrayLike<number>): { area: number; volume: number } {
   let area = 0;
